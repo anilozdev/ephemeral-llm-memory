@@ -2,9 +2,19 @@ use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap;
 
+const MAX_UNIGRAM_SCAN: usize = 96;
+const MAX_TRIGRAM_SCAN: usize = 32;
+
 #[inline(always)]
 fn fast_sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+#[inline(always)]
+fn pack_trigram(t_m2: u32, t_m1: u32, t_0: u32) -> u64 {
+    ((t_m2 as u64 & 0x1F_FFFF) << 42)
+        | ((t_m1 as u64 & 0x1F_FFFF) << 21)
+        | (t_0 as u64 & 0x1F_FFFF)
 }
 
 #[inline(always)]
@@ -34,11 +44,13 @@ struct TailStepState {
 
 /// Zero-backpropagation Rust ephemeral memory core (`PyO3` + `FxHashMap` O(1) inverted index).
 ///
-/// Combines:
-/// 1. O(B) CPU active-vocabulary tracking (eliminating GPU `torch.unique` host-device stalls),
-/// 2. Consensus-gated multi-layer semantic kNN probabilities,
-/// 3. Exact `1, 2, 3, 5`-token suffix Pitman-Yor discounting with Gini concentration scaling,
-/// 4. Online 4-expert causal Sequential Bayesian Model Averaging (BMA).
+/// Upgraded in v0.3 for O(1) latency & bounded memory on 100K-1M+ token infinite streams:
+/// 1. Clock-LRU active vocabulary recycling (`max_act = 4096`) so brand-new tokens at
+///    step 100,000+ continuously acquire fast-weight columns without growing VRAM.
+/// 2. Bounded `MAX_UNIGRAM_SCAN` posting scan + exact 64-bit `trigram_index` so stopword
+///    frequency never causes O(N^2) slowdown while rare 3-token identifiers from step 0
+///    are retrieved in O(1) hash time 100,000+ tokens later.
+/// 3. Consensus-gated semantic kNN + Pitman-Yor Gini discounting + Sequential BMA.
 #[pyclass]
 pub struct RustEphemeralCore {
     vocab_size: usize,
@@ -49,13 +61,16 @@ pub struct RustEphemeralCore {
     decay_rate: f32,
     bma_eta: f32,
 
-    // Active document vocabulary tracker (eliminates GPU `torch.unique` synchronization)
+    // Active document vocabulary tracker + Clock-LRU state
     tok_to_act: Vec<i32>,
     active_ids: Vec<i64>,
+    ref_bits: Vec<u8>,
+    clock_hand: usize,
 
-    // O(1) inverted-index episodic token memory
+    // O(1) unigram + 64-bit 3-gram inverted-index episodic token memory
     past_tokens: Vec<u32>,
     pos_index: FxHashMap<u32, Vec<u32>>,
+    trigram_index: FxHashMap<u64, Vec<u32>>,
 
     // Online 4-expert causal Sequential Bayesian Model Averaging (Sequential BMA)
     expert_log_w: [f32; 4],
@@ -86,8 +101,11 @@ impl RustEphemeralCore {
             bma_eta,
             tok_to_act: vec![-1; vocab_size],
             active_ids: Vec::with_capacity(max_act),
-            past_tokens: Vec::with_capacity(4096),
+            ref_bits: Vec::with_capacity(max_act),
+            clock_hand: 0,
+            past_tokens: Vec::with_capacity(8192),
             pos_index: FxHashMap::default(),
+            trigram_index: FxHashMap::default(),
             expert_log_w: [
                 0.15_f32.ln(),
                 0.20_f32.ln(),
@@ -100,7 +118,7 @@ impl RustEphemeralCore {
         core
     }
 
-    /// Resets all document-local ephemeral memory state in O(M_act) time at session/article boundaries.
+    /// Resets all document-local ephemeral memory state in O(M_act) time at session boundaries.
     pub fn reset(&mut self) {
         for &tid in &self.active_ids {
             let idx = tid as usize;
@@ -109,8 +127,11 @@ impl RustEphemeralCore {
             }
         }
         self.active_ids.clear();
+        self.ref_bits.clear();
+        self.clock_hand = 0;
         self.past_tokens.clear();
         self.pos_index.clear();
+        self.trigram_index.clear();
         self.expert_log_w = [
             0.15_f32.ln(),
             0.20_f32.ln(),
@@ -128,12 +149,19 @@ impl RustEphemeralCore {
         self.past_tokens.len()
     }
 
+    pub fn cpu_ram_bytes(&self) -> usize {
+        let past_b = self.past_tokens.capacity() * std::mem::size_of::<u32>();
+        let act_b = self.tok_to_act.capacity() * std::mem::size_of::<i32>()
+            + self.active_ids.capacity() * std::mem::size_of::<i64>();
+        let idx_b = self.pos_index.len() * 32 + self.trigram_index.len() * 32 + self.past_tokens.len() * 8;
+        past_b + act_b + idx_b
+    }
+
     pub fn get_active_ids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
         self.active_ids.clone().into_pyarray(py)
     }
 
-    /// Registers unseen target tokens into the active document subspace in O(B) CPU time
-    /// without invoking `torch.unique` on the GPU, returning `(active_ids, local_col_indices)`.
+    /// Backward-compatible non-evicting active-vocabulary mapper (`M_act <= max_act`).
     pub fn register_and_map_tokens<'py>(
         &mut self,
         py: Python<'py>,
@@ -146,10 +174,13 @@ impl RustEphemeralCore {
             let tok_u = tok_i64 as usize;
             if tok_u < self.vocab_size {
                 let mut loc = self.tok_to_act[tok_u];
-                if loc < 0 && self.active_ids.len() < self.max_act {
+                if loc >= 0 {
+                    self.ref_bits[loc as usize] = 1;
+                } else if self.active_ids.len() < self.max_act {
                     loc = self.active_ids.len() as i32;
                     self.tok_to_act[tok_u] = loc;
                     self.active_ids.push(tok_i64);
+                    self.ref_bits.push(1);
                 }
                 local_y.push(loc as i64);
             } else {
@@ -163,12 +194,74 @@ impl RustEphemeralCore {
         )
     }
 
+    /// Clock-LRU active-vocabulary mapper for 100K+ token infinite streams.
+    /// When `active_ids.len() == max_act`, recycles the oldest unreferenced slot in O(1)
+    /// amortized time and returns `(active_ids, local_y, recycled_cols, recycled_new_tokens)`.
+    pub fn register_and_map_tokens_lru<'py>(
+        &mut self,
+        py: Python<'py>,
+        y_blk: PyReadonlyArray1<'py, i64>,
+    ) -> (
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+    ) {
+        let y_slice = y_blk.as_slice().expect("y_blk must be contiguous");
+        let mut local_y = Vec::with_capacity(y_slice.len());
+        let mut evicted_cols: Vec<i64> = Vec::new();
+        let mut evicted_new_toks: Vec<i64> = Vec::new();
+
+        for &tok_i64 in y_slice {
+            let tok_u = tok_i64 as usize;
+            if tok_u < self.vocab_size {
+                let mut loc = self.tok_to_act[tok_u];
+                if loc >= 0 {
+                    self.ref_bits[loc as usize] = 1;
+                } else if self.active_ids.len() < self.max_act {
+                    loc = self.active_ids.len() as i32;
+                    self.tok_to_act[tok_u] = loc;
+                    self.active_ids.push(tok_i64);
+                    self.ref_bits.push(1);
+                } else if self.max_act > 0 {
+                    // Second-chance Clock sweep
+                    loop {
+                        let slot = self.clock_hand;
+                        self.clock_hand = (self.clock_hand + 1) % self.max_act;
+                        if self.ref_bits[slot] == 1 {
+                            self.ref_bits[slot] = 0;
+                        } else {
+                            let old_tok = self.active_ids[slot] as usize;
+                            if old_tok < self.tok_to_act.len() {
+                                self.tok_to_act[old_tok] = -1;
+                            }
+                            self.active_ids[slot] = tok_i64;
+                            self.tok_to_act[tok_u] = slot as i32;
+                            self.ref_bits[slot] = 1;
+                            loc = slot as i32;
+                            evicted_cols.push(slot as i64);
+                            evicted_new_toks.push(tok_i64);
+                            break;
+                        }
+                    }
+                }
+                local_y.push(loc as i64);
+            } else {
+                local_y.push(-1);
+            }
+        }
+
+        (
+            self.active_ids.clone().into_pyarray(py),
+            local_y.into_pyarray(py),
+            evicted_cols.into_pyarray(py),
+            evicted_new_toks.into_pyarray(py),
+        )
+    }
+
     /// Executes strictly causal (`s < g`) O(1) hash-indexed `1, 2, 3, 5`-token suffix
     /// Pitman-Yor + Semantic kNN + Sequential BMA fusion using ONLY input tokens `x_curr`
     /// and causal similarity summaries.
-    ///
-    /// Allocates zero `[T, V]` dense matrices and returns the exact sparse decomposition:
-    ///   `p_out[t, v] = beta_base[t] * p_base[t, v] + sum_{(r=t, tok=v)} sparse_prob`
     #[allow(clippy::too_many_arguments)]
     pub fn fuse_chunk<'py>(
         &mut self,
@@ -197,7 +290,6 @@ impl RustEphemeralCore {
 
         let x_u32: Vec<u32> = x_sl.iter().map(|&v| v as u32).collect();
 
-        // Helper closure: retrieves token at global stream index u in [0 .. n_past + t_len)
         let get_tok = |u: usize, past: &[u32], cur: &[u32]| -> u32 {
             if u < past.len() {
                 past[u]
@@ -211,7 +303,6 @@ impl RustEphemeralCore {
         let mut sp_toks: Vec<i64> = Vec::with_capacity(t_len * 24);
         let mut sp_probs: Vec<f32> = Vec::with_capacity(t_len * 24);
 
-        // Causal intra-chunk inverted index for token positions seen within [0 .. t)
         let mut intra_index: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         self.tail_states.clear();
 
@@ -282,14 +373,14 @@ impl RustEphemeralCore {
             };
             let one_minus_lam = 1.0 - lam_sem;
 
-            // --- 2. Experts 2 & 3: O(1) Inverted-Index Exact 1,2,3,5-Token LCS Pitman-Yor ---
+            // --- 2. Experts 2 & 3: O(1) Bounded Unigram + Long-Range 3-Gram LCS Pitman-Yor ---
             let mut lcs_map: FxHashMap<u32, (f32, f32)> = FxHashMap::default();
             let mut n_tot_c = 0.0_f32;
             let mut n_tot_a = 0.0_f32;
 
-            let mut process_candidate = |s: usize| {
+            let mut process_candidate = |s: usize, long_range_floor: bool| {
                 let dist = (g - s) as f32;
-                let rec = (-self.decay_rate * dist).exp();
+                let mut rec = (-self.decay_rate * dist).exp();
                 let m2 = g >= 1
                     && s >= 1
                     && get_tok(g - 1, &self.past_tokens, &x_u32)
@@ -306,6 +397,10 @@ impl RustEphemeralCore {
                         == get_tok(s - 3, &self.past_tokens, &x_u32)
                     && get_tok(g - 4, &self.past_tokens, &x_u32)
                         == get_tok(s - 4, &self.past_tokens, &x_u32);
+
+                if long_range_floor && m3 {
+                    rec = rec.max(0.22);
+                }
 
                 let mut wc = 0.18_f32;
                 let mut wa = 0.35_f32;
@@ -332,19 +427,42 @@ impl RustEphemeralCore {
                 n_tot_a += wa;
             };
 
+            let mut unigram_min_pos: usize = 0;
             if let Some(past_hits) = self.pos_index.get(&tok_q) {
-                for &s_u32 in past_hits {
+                let start_idx = past_hits.len().saturating_sub(MAX_UNIGRAM_SCAN);
+                if start_idx > 0 {
+                    unigram_min_pos = past_hits[start_idx] as usize;
+                }
+                for &s_u32 in &past_hits[start_idx..] {
                     let s = s_u32 as usize;
                     if s < g {
-                        process_candidate(s);
+                        process_candidate(s, unigram_min_pos > 0);
                     }
                 }
             }
+
+            // Long-range O(1) 3-gram index lookup for positions older than `unigram_min_pos`
+            if unigram_min_pos > 0 && g >= 2 {
+                let t_m1 = get_tok(g - 1, &self.past_tokens, &x_u32);
+                let t_m2 = get_tok(g - 2, &self.past_tokens, &x_u32);
+                let tri_key = pack_trigram(t_m2, t_m1, tok_q);
+                if let Some(tri_hits) = self.trigram_index.get(&tri_key) {
+                    let tri_start = tri_hits.len().saturating_sub(MAX_TRIGRAM_SCAN);
+                    for &s_u32 in &tri_hits[tri_start..] {
+                        let s = s_u32 as usize;
+                        if s < unigram_min_pos && s < g {
+                            process_candidate(s, true);
+                        }
+                    }
+                }
+            }
+
             if let Some(intra_hits) = intra_index.get(&tok_q) {
-                for &s_u32 in intra_hits {
+                let start_idx = intra_hits.len().saturating_sub(MAX_UNIGRAM_SCAN);
+                for &s_u32 in &intra_hits[start_idx..] {
                     let s = s_u32 as usize;
                     if s < g {
-                        process_candidate(s);
+                        process_candidate(s, false);
                     }
                 }
             }
@@ -383,7 +501,6 @@ impl RustEphemeralCore {
             let sem_mult = pi[1] + pi[2] * scale_c + pi[3] * scale_a;
             beta_out[t] = pi[0] + one_minus_lam * sem_mult;
 
-            // Sparse additive probability mass (non-zero on <= 72 tokens in sem_map U lcs_map)
             let mut combined_sparse: FxHashMap<u32, f32> = FxHashMap::default();
             if lam_sem > 0.0 {
                 let factor = lam_sem * sem_mult;
@@ -407,7 +524,7 @@ impl RustEphemeralCore {
                 }
             }
 
-            // --- 4. Causal Micro-Block BMA Update (only when `t + 1 < t_len` is already observed) ---
+            // --- 4. Causal Micro-Block BMA Update ---
             let full_last_block_start = ((t_len.saturating_sub(1)) / m_step) * m_step;
             if use_bma && t_len > 1 {
                 if t < full_last_block_start {
@@ -454,7 +571,6 @@ impl RustEphemeralCore {
                 }
             }
 
-            // Record global position `g` in intra_index for subsequent steps `t' > t` (`s < g'`)
             intra_index.entry(tok_q).or_default().push(g as u32);
         }
 
@@ -468,7 +584,7 @@ impl RustEphemeralCore {
 
     /// Commits a chunk into persistent session memory AFTER target evaluation completes:
     /// 1) Updates Sequential BMA weights on the trailing micro-block using observed `y_tail`.
-    /// 2) Appends `x_curr` tokens into `past_tokens` and the O(1) `pos_index` inverted map.
+    /// 2) Appends `x_curr` tokens into `past_tokens`, `pos_index`, and 64-bit `trigram_index`.
     pub fn commit_chunk<'py>(
         &mut self,
         x_curr: PyReadonlyArray1<'py, i64>,
@@ -516,15 +632,22 @@ impl RustEphemeralCore {
         self.past_tokens.reserve(x_sl.len());
         for (offset, &tok_i64) in x_sl.iter().enumerate() {
             let tok_u32 = tok_i64 as u32;
-            let g_pos = (base_pos + offset) as u32;
+            let g_pos = base_pos + offset;
             self.past_tokens.push(tok_u32);
-            self.pos_index.entry(tok_u32).or_default().push(g_pos);
+            self.pos_index.entry(tok_u32).or_default().push(g_pos as u32);
+            if g_pos >= 2 {
+                let tri_key = pack_trigram(
+                    self.past_tokens[g_pos - 2],
+                    self.past_tokens[g_pos - 1],
+                    tok_u32,
+                );
+                self.trigram_index.entry(tri_key).or_default().push(g_pos as u32);
+            }
         }
     }
 
-    /// O(hits) suffix continuation lookup for autoregressive decoding safety gating.
-    /// Given the trailing 2 or 3 generated token IDs and current base entropy `h_bits`,
-    /// returns `(scale_base, gini_impurity, cont_token_ids, cont_sparse_probs)`.
+    /// O(1) suffix continuation lookup for autoregressive decoding safety gating,
+    /// using direct `trigram_index` lookup on 3-token tails and bounded `pos_index` scan on 2-token tails.
     #[pyo3(signature = (gen_tail, h_bits, alpha_scale=1.2, beta_div=1.5))]
     pub fn query_decode_suffix<'py>(
         &self,
@@ -553,29 +676,35 @@ impl RustEphemeralCore {
         let t_last1 = tail_sl[tail_sl.len() - 1] as u32;
         let t_last2 = tail_sl[tail_sl.len() - 2] as u32;
         let has_3 = tail_sl.len() >= 3;
-        let t_last3 = if has_3 {
-            tail_sl[tail_sl.len() - 3] as u32
-        } else {
-            0
-        };
 
-        let mut hits2: Vec<usize> = Vec::new();
         let mut hits3: Vec<usize> = Vec::new();
-
-        if let Some(positions) = self.pos_index.get(&t_last1) {
-            for &pos_u32 in positions {
-                let s = pos_u32 as usize;
-                if s >= 1 && s + 1 < n_doc && self.past_tokens[s - 1] == t_last2 {
-                    hits2.push(s);
-                    if has_3 && s >= 2 && self.past_tokens[s - 2] == t_last3 {
+        if has_3 {
+            let t_last3 = tail_sl[tail_sl.len() - 3] as u32;
+            let tri_key = pack_trigram(t_last3, t_last2, t_last1);
+            if let Some(tri_positions) = self.trigram_index.get(&tri_key) {
+                let start_i = tri_positions.len().saturating_sub(64);
+                for &pos_u32 in &tri_positions[start_i..] {
+                    let s = pos_u32 as usize;
+                    if s + 1 < n_doc {
                         hits3.push(s);
                     }
                 }
             }
         }
 
-        // Require either an exact 3-token suffix match (locks multi-subword identifiers)
-        // or >= 2 consistent 2-token occurrences (avoids single-sample N=1 Gini=0 illusions).
+        let mut hits2: Vec<usize> = Vec::new();
+        if hits3.is_empty() {
+            if let Some(positions) = self.pos_index.get(&t_last1) {
+                let start_i = positions.len().saturating_sub(256);
+                for &pos_u32 in &positions[start_i..] {
+                    let s = pos_u32 as usize;
+                    if s >= 1 && s + 1 < n_doc && self.past_tokens[s - 1] == t_last2 {
+                        hits2.push(s);
+                    }
+                }
+            }
+        }
+
         if hits3.is_empty() && hits2.len() < 2 {
             return (
                 1.0_f32,

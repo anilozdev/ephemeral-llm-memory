@@ -1,0 +1,108 @@
+name: Build Wheels & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rust-wheels:
+    name: Rust PyO3 Wheel (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-14]
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build native ephemeral_rust wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: ephemeral_rust
+          command: build
+          manylinux: ${{ runner.os == 'Linux' && '2_28' || '' }}
+          args: --release --out dist --interpreter python
+
+      - name: Smoke-test compiled wheel
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip numpy
+          python -m pip install ephemeral_rust/dist/*.whl
+          python -c "
+          import numpy as np, ephemeral_rust
+          core = ephemeral_rust.RustEphemeralCore(151936)
+          act, loc, ev_c, ev_t = core.register_and_map_tokens_lru(np.array([10, 20, 30, 20], dtype=np.int64))
+          assert len(act) == 3 and core.active_count() == 3
+          x = np.array([10, 20, 30, 40], dtype=np.int64)
+          h = np.ones(4, dtype=np.float32)
+          sim = np.full((4, 1), -1e9, dtype=np.float32)
+          pos = np.zeros((4, 1), dtype=np.int64)
+          pnx = np.full(3, 0.1, dtype=np.float32)
+          beta, r, t, p = core.fuse_chunk(x, h, sim, pos, pnx, True)
+          core.commit_chunk(x, np.array([50], dtype=np.int64), np.array([0.1], dtype=np.float32))
+          assert core.past_len() == 4
+          print('Smoke test passed for ephemeral_rust on', '${{ matrix.os }}', 'py${{ matrix.python-version }}')
+          "
+
+      - name: Upload native wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ephemeral_rust/dist/*.whl
+
+  python-sdk-wheel:
+    name: Pure-Python SDK Wheel (ephemeral-memory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build ephemeral-memory wheel & sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+      - name: Upload SDK wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-python-sdk
+          path: dist/*.whl
+
+  attach-release-wheels:
+    name: Attach Precompiled Wheels to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [rust-wheels, python-sdk-wheel]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all built wheels
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload wheels to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh artifacts/*.whl
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" artifacts/*.whl --clobber

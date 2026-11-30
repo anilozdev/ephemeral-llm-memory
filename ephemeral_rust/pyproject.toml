@@ -4,6 +4,10 @@ build-backend = "maturin"
 
 [project]
 name = "ephemeral_rust"
-version = "0.1.0"
-description = "Zero-Backprop O(1) Token-LCS Pitman-Yor & Sequential BMA Native Rust Engine"
+version = "0.3.0"
+description = "Zero-Backprop O(1) Token-LCS Pitman-Yor, 3-Gram Long-Range Index & Sequential BMA Native Rust Engine"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+]

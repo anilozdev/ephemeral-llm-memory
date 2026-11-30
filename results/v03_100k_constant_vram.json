@@ -1,0 +1,195 @@
+{
+  "hardware": "AMD Radeon RX 9070 XT (dtype=torch.bfloat16)",
+  "model": "Qwen/Qwen3-1.7B",
+  "total_tokens": 102400,
+  "kv_budget": 384,
+  "ephemeral_checkpoints": [
+    {
+      "tokens": 4096,
+      "chunk_tok_per_s": 8963.5,
+      "rust_us_per_tok": 0.15,
+      "vram_allocated_gib": 3.429,
+      "vram_peak_gib": 4.908,
+      "active_vocab_cols": 1173,
+      "episodic_spans": 85,
+      "rust_ram_mb": 0.81
+    },
+    {
+      "tokens": 16384,
+      "chunk_tok_per_s": 9586.9,
+      "rust_us_per_tok": 0.19,
+      "vram_allocated_gib": 3.458,
+      "vram_peak_gib": 5.81,
+      "active_vocab_cols": 3173,
+      "episodic_spans": 341,
+      "rust_ram_mb": 1.27
+    },
+    {
+      "tokens": 32768,
+      "chunk_tok_per_s": 8797.8,
+      "rust_us_per_tok": 0.26,
+      "vram_allocated_gib": 3.458,
+      "vram_peak_gib": 5.81,
+      "active_vocab_cols": 4096,
+      "episodic_spans": 682,
+      "rust_ram_mb": 1.87
+    },
+    {
+      "tokens": 49152,
+      "chunk_tok_per_s": 10472.2,
+      "rust_us_per_tok": 0.32,
+      "vram_allocated_gib": 3.458,
+      "vram_peak_gib": 5.81,
+      "active_vocab_cols": 4096,
+      "episodic_spans": 1023,
+      "rust_ram_mb": 2.51
+    },
+    {
+      "tokens": 65536,
+      "chunk_tok_per_s": 9748.6,
+      "rust_us_per_tok": 0.29,
+      "vram_allocated_gib": 3.458,
+      "vram_peak_gib": 5.81,
+      "active_vocab_cols": 4096,
+      "episodic_spans": 1365,
+      "rust_ram_mb": 3.07
+    },
+    {
+      "tokens": 81920,
+      "chunk_tok_per_s": 9022.5,
+      "rust_us_per_tok": 0.33,
+      "vram_allocated_gib": 3.458,
+      "vram_peak_gib": 5.81,
+      "active_vocab_cols": 4096,
+      "episodic_spans": 1706,
+      "rust_ram_mb": 3.8
+    },
+    {
+      "tokens": 98304,
+      "chunk_tok_per_s": 8664.7,
+      "rust_us_per_tok": 0.32,
+      "vram_allocated_gib": 3.458,
+      "vram_peak_gib": 5.81,
+      "active_vocab_cols": 4096,
+      "episodic_spans": 2047,
+      "rust_ram_mb": 4.34
+    },
+    {
+      "tokens": 102400,
+      "chunk_tok_per_s": 8153.2,
+      "rust_us_per_tok": 0.32,
+      "vram_allocated_gib": 3.458,
+      "vram_peak_gib": 4.911,
+      "active_vocab_cols": 4096,
+      "episodic_spans": 2133,
+      "rust_ram_mb": 4.46
+    }
+  ],
+  "full_kv_vram_curve": [
+    {
+      "tokens": 4096,
+      "kv_resident_gib": 3.674,
+      "peak_forward_gib": 6.301,
+      "status": "measured"
+    },
+    {
+      "tokens": 8192,
+      "kv_resident_gib": 4.112,
+      "peak_forward_gib": 14.428,
+      "status": "measured"
+    },
+    {
+      "tokens": 16384,
+      "kv_resident_gib": 4.955,
+      "peak_forward_gib": null,
+      "status": "kv_floor_oom_eager"
+    },
+    {
+      "tokens": 32768,
+      "kv_resident_gib": 6.705,
+      "peak_forward_gib": null,
+      "status": "kv_floor_oom_eager"
+    },
+    {
+      "tokens": 49152,
+      "kv_resident_gib": 8.455,
+      "peak_forward_gib": null,
+      "status": "kv_floor_oom_eager"
+    },
+    {
+      "tokens": 65536,
+      "kv_resident_gib": 10.205,
+      "peak_forward_gib": null,
+      "status": "kv_floor_oom_eager"
+    },
+    {
+      "tokens": 81920,
+      "kv_resident_gib": 11.955,
+      "peak_forward_gib": null,
+      "status": "kv_floor_oom_eager"
+    },
+    {
+      "tokens": 102400,
+      "kv_resident_gib": 14.143,
+      "peak_forward_gib": null,
+      "status": "kv_floor_oom_eager"
+    }
+  ],
+  "needle_2hop_qa": {
+    "Truncated_384": {
+      "em": 0.0,
+      "f1": 0.0,
+      "both_hops_recall": 0.0
+    },
+    "BM25_RAG_384": {
+      "em": 80.0,
+      "f1": 80.0,
+      "both_hops_recall": 80.0
+    },
+    "Ephemeral_v03_384": {
+      "em": 100.0,
+      "f1": 100.0,
+      "both_hops_recall": 100.0
+    }
+  },
+  "needle_predictions": [
+    {
+      "id": "N1_Depth_97K_Ago",
+      "gold": "Ti6Al4V-Grade29-K812",
+      "pred": "Ti6Al4V-Grade29-K812",
+      "em": 1.0,
+      "both_hops_recalled": true
+    },
+    {
+      "id": "N2_Depth_75K_Ago",
+      "gold": "Argon-Neon-99P4-Mix7",
+      "pred": "Argon-Neon-99P4-Mix7",
+      "em": 1.0,
+      "both_hops_recalled": true
+    },
+    {
+      "id": "N3_Depth_50K_Ago",
+      "gold": "FFKM-Kalrez-7075-HT",
+      "pred": "FFKM-Kalrez-7075-HT",
+      "em": 1.0,
+      "both_hops_recalled": true
+    },
+    {
+      "id": "N4_Depth_26K_Ago",
+      "gold": "Bismuth-Chloride-BiCl3-R9",
+      "pred": "Bismuth-Chloride-BiCl3-R9",
+      "em": 1.0,
+      "both_hops_recalled": true
+    },
+    {
+      "id": "N5_Depth_8K_Ago",
+      "gold": "FW-NavCore-v8.41-SHA77",
+      "pred": "FW-NavCore-v8.41-SHA77",
+      "em": 1.0,
+      "both_hops_recalled": true
+    }
+  ],
+  "rolling_chat_eviction_recall": true,
+  "rolling_chat_final_reply": "Glacier-Vault-ZX408",
+  "weight_drift": 0.0
+}

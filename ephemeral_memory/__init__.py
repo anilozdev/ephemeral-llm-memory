@@ -1,5 +1,6 @@
 """
-`ephemeral_memory` — Zero-backpropagation Rust/PyO3 + PyTorch ephemeral memory for frozen LLMs.
+`ephemeral_memory` — Zero-backpropagation Rust/PyO3 + O(1) Ring-Buffer PyTorch
+ephemeral memory engine for frozen LLMs.
 """
 
 from .bm25 import StandardBM25Retriever
@@ -15,12 +16,13 @@ from .hooks import (
 from .session import (
     EphemeralSession,
     extract_final_answer,
+    format_chat_prompt,
     format_qa_prompt,
     normalize_qa_answer,
     score_qa_prediction,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "DualLayerHookCapture",
@@ -30,6 +32,7 @@ __all__ = [
     "StandardBM25Retriever",
     "extract_final_answer",
     "fingerprint_model",
+    "format_chat_prompt",
     "format_qa_prompt",
     "infer_backbone_dims",
     "load_frozen_llm",
