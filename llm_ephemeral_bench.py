@@ -2,25 +2,26 @@
 """
 llm_ephemeral_bench.py
 ======================
-Orta-Boy Akıl Yürüten Donmuş LLM Çekirdeği (`Qwen/Qwen3-1.7B`) + 0-Backprop Geçici
-Hafıza v3 Mimarisi vs 2x+ Büyük Statik LLM (`Qwen/Qwen3-4B`) Kıyaslama Motoru.
+Mid-Size Reasoning Frozen LLM Backbone (`Qwen/Qwen3-1.7B`) + 0-Backprop Ephemeral
+Memory v3 Architecture vs. 2x+ Larger Static LLM (`Qwen/Qwen3-4B`) Benchmark Engine.
 
-Bu betik iki temel boyutu sızıntısız ve deterministik olarak ölçer:
-1. Uzun Görülmemiş Wikipedia Makaleleri (`WikiText-2 Raw Test`) Token Perplexity (PPL):
-   - Genel PPL, Sıradan Kelime PPL ve Görülmemiş/Nadir Varlık (OOV) PPL.
-   - 151,936 BPE token uzayına ölçeklenmiş:
-     * Aktif-Sözlük 0-Backprop Seyrek k-WTA Hızlı Ağırlıklar (`ActiveVocabKWTA`)
-     * Çok-Katmanlı Uzlaşısal Anlamsal kNN (`h_mid` + `h_final` JL projeksiyonu)
-     * 18-Bit Paketlenmiş Kayıpsız BPE Token-LCS (`1, 2, 3, 5`-token) Pitman-Yor Hafızası
-     * 4-Uzmanlı Çevrimiçi Nedensel Bayesçi Model Ortalaması (`Sequential BMA`)
-2. Gerçek Soru-Cevap (QA) ve Çok-Adımlı Akıl Yürütme (Multi-Hop Reasoning) Doğruluk Testi:
-   - Görülmemiş çok-varlıklı bilimsel, mühendislik, finans, tıp ve tarihsel raporlar üzerinde
-     24 soruluk Çok-Adımlı Çıkarım + Hassas Varlık/Sayı/Kod Doğruluğu testi (Exact Match & F1):
-     * Mod A (Tam Bağlam / Full-KV): Tüm doküman hem 1.7B hem 4B modelin KV-cache'indeyken
-       üretim esnasında geçici hafıza destekli kod çözmenin (decoding) halüsinasyonu önlemesi.
-     * Mod B (Sınırlı KV-Cache / Uzun Doküman Bellek Testi): Erken paragraflar KV-cache'ten
-       atıldığında (`kv_budget` sınırı), donmuş-anahtarlı geçici epizodik hafızanın + üretim
-       füzyonunun `Qwen3-4B`'ye kıyasla doğruluk üstünlüğü.
+This script deterministically evaluates two primary dimensions with zero data leakage:
+1. Long Unseen Wikipedia Articles (`WikiText-2 Raw Test`) Token Perplexity (PPL):
+   - Overall PPL, Ordinary Word PPL, and Unseen/Rare Entity (OOV) PPL.
+   - Scaled to the 151,936 BPE token vocabulary:
+     * Active-Vocabulary 0-Backprop Sparse k-WTA Fast Weights (`ActiveVocabKWTA`)
+     * Multi-Layer Consensus Semantic kNN (`h_mid` + `h_final` native/JL projection)
+     * 18-Bit Packed Lossless BPE Token-LCS (`1, 2, 3, 5`-token) Pitman-Yor Memory
+     * 4-Expert Online Causal Bayesian Model Averaging (`Sequential BMA`)
+2. Grounded Question Answering (QA) & Multi-Hop Reasoning Accuracy Benchmark:
+   - 24-question Multi-Hop Inference + High-Precision Entity/Number/Code Accuracy test
+     (Exact Match & F1) across unseen multi-entity scientific, engineering, financial,
+     clinical, and historical dossiers:
+     * Mode A (Full Context / Full-KV): Suppressing generation hallucinations via ephemeral
+       memory-assisted decoding when the full document resides in the KV cache of both 1.7B and 4B.
+     * Mode B (Bounded KV-Cache / Long-Document Memory Test): Accuracy advantage of frozen-key
+       ephemeral episodic retrieval + decoding fusion over `Qwen3-4B` when early sections are
+       evicted from the KV cache (`kv_budget` cap).
 """
 
 from __future__ import annotations
@@ -69,7 +70,7 @@ IS_ROCM = getattr(torch.version, "hip", None) is not None
 
 
 # ---------------------------------------------------------------------------
-# 1. Donanım, ROCm Uyumluluğu & 2 Milyar Parametrelik Sıfır-Kayma Parmak İzi
+# 1. Hardware, ROCm Compatibility & 2B-Parameter Zero-Drift Fingerprinting
 # ---------------------------------------------------------------------------
 
 def setup_rocm_and_device() -> Tuple[torch.device, torch.dtype, str]:
@@ -89,8 +90,8 @@ def setup_rocm_and_device() -> Tuple[torch.device, torch.dtype, str]:
 @torch.no_grad()
 def fingerprint_large_model(model: nn.Module) -> Dict[str, Tuple[float, float, int]]:
     """
-    VRAM'i kopyalamadan 2B+ parametreli modelin her tensörü için kesin float64 toplamı,
-    maksimum mutlak değeri ve eleman sayısını kaydeder (en ufak 1-bit ağırlık değişimini yakalar).
+    Records the exact float64 sum, maximum absolute value, and element count of every
+    parameter tensor in a 2B+ model without duplicating VRAM (catches any 1-bit weight mutation).
     """
     fp: Dict[str, Tuple[float, float, int]] = {}
     for name, param in model.named_parameters():
@@ -110,7 +111,7 @@ def verify_zero_drift_large_model(
 ) -> float:
     max_drift = 0.0
     for name, param in model.named_parameters():
-        assert not param.requires_grad, f"Parametre dondurulmamış: {name}"
+        assert not param.requires_grad, f"Parameter is not frozen: {name}"
         p_f64 = param.detach().double()
         ref_sum, ref_max, ref_n = ref_fp[name]
         assert param.numel() == ref_n
@@ -121,9 +122,9 @@ def verify_zero_drift_large_model(
 
 
 def load_frozen_hf_llm(model_id: str, device: torch.device, dtype: torch.dtype) -> nn.Module:
-    print(f"\n[Model Yükleniyor] {model_id} ({dtype})...")
+    print(f"\n[Loading Model] {model_id} ({dtype})...")
     t0 = time.perf_counter()
-    # ROCm üzerinde tam kararlılık için eager/sdpa(MATH) otomatik seçimi
+    # Automatic eager/sdpa(MATH) selection for full numerical stability on ROCm
     attn_impl = "eager" if IS_ROCM else "sdpa"
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
@@ -138,16 +139,16 @@ def load_frozen_hf_llm(model_id: str, device: torch.device, dtype: torch.dtype) 
     n_params = sum(p.numel() for p in model.parameters())
     vram_gb = torch.cuda.memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else 0.0
     print(
-        f"  -> Yüklendi ve donduruldu: {n_params / 1e9:.2f}B parametre | "
-        f"Aktif VRAM: {vram_gb:.2f} GiB | Süre: {time.perf_counter() - t0:.1f}s"
+        f"  -> Loaded and frozen: {n_params / 1e9:.2f}B parameters | "
+        f"Active VRAM: {vram_gb:.2f} GiB | Time: {time.perf_counter() - t0:.1f}s"
     )
     return model
 
 
 class DualLayerHookCapture:
     """
-    28+ katmanlı büyük LLM'de tüm gizli durumları bellekte tutmak yerine YALNIZCA orta
-    katmanı (`layers[L//2]`) ve son RMSNorm çıktısını (`model.norm`) yakalayan hafif kanca.
+    Lightweight forward hook capturing ONLY the middle layer (`layers[L//2]`) and final
+    RMSNorm output (`model.norm`) instead of materializing all hidden states across 28+ layers.
     """
 
     def __init__(self, hf_model: nn.Module):
@@ -174,7 +175,7 @@ class DualLayerHookCapture:
 
 
 # ---------------------------------------------------------------------------
-# 2. 151,936-Token BPE Uzayında 0-Backprop Geçici Hafıza Motoru (v3)
+# 2. 0-Backprop Ephemeral Memory Engine in 151,936-Token BPE Space (v3)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -190,21 +191,21 @@ class LLMEphemeralConfig:
     sem_temp: float = 30.0
     py_alpha_cons: float = 2.6
     py_alpha_aggr: float = 1.25
-    recency_half_life: float = 2500.0  # token cinsinden yarı-ömür
+    recency_half_life: float = 2500.0  # half-life in tokens
     bma_eta: float = 0.28
 
 
 class TokenEphemeralEngineV3:
     """
-    Büyük sözlüklü (`vocab_size = 151,936`) donmuş LLM çekirdeği için 0-Backprop Geçici Hafıza:
-      1) Aktif-Sözlük Seyrek k-WTA Hızlı Ağırlıklar (`ActiveVocabKWTA`):
-         600 MB yoğun matris yerine yalnızca dokümanda görülen benzersiz BPE token'ları
-         (`M_act <= 4096`) için hızlı ağırlık sütunu açar (< 16 MB, < 0.2 ms/dilim!).
-      2) Çok-Katmanlı JL-Projeksiyonlu Uzlaşısal Anlamsal kNN (`h_mid` + `h_final` -> 512B).
-      3) 18-Bit Kayıpsız Paketlenmiş BPE Token-LCS (`1, 2, 3, 5`-token sonek) Pitman-Yor Hafızası.
-      4) 4-Uzmanlı Çevrimiçi Nedensel Bayesçi Model Ortalaması (`Sequential BMA`).
-      5) Soru-Cevap Üretimi (`generate_answer`) sırasında hem Epizodik Pasaj Geri-Çağırma
-         hem adım-adım kopya doğrulamalı (hallucination-free) kod çözme!
+    0-Backprop Ephemeral Memory for a large-vocabulary (`vocab_size = 151,936`) frozen LLM backbone:
+      1) Active-Vocabulary Sparse k-WTA Fast Weights (`ActiveVocabKWTA`):
+         Instead of a 600 MB dense matrix, allocates fast-weight columns strictly for unique BPE
+         tokens observed in the current document (`M_act <= 4096`; < 16 MB, < 0.2 ms/chunk!).
+      2) Multi-Layer JL-Projected Consensus Semantic kNN (`h_mid` + `h_final` -> 512D / native).
+      3) 18-Bit Lossless Packed BPE Token-LCS (`1, 2, 3, 5`-token suffix) Pitman-Yor Memory.
+      4) 4-Expert Online Causal Bayesian Model Averaging (`Sequential BMA`).
+      5) Both Episodic Span Retrieval and step-by-step copy-verified (hallucination-free)
+         decoding during QA generation!
     """
 
     def __init__(
@@ -223,14 +224,14 @@ class TokenEphemeralEngineV3:
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
 
-        # 2 * d_model -> sem_dim (anlamsal kNN JL projeksiyonu) ve -> kwta_dim (seyrek hızlı ağırlık projeksiyonu)
+        # 2 * d_model -> sem_dim (semantic kNN JL projection) and -> kwta_dim (sparse fast-weight projection)
         proj_sem = torch.randn(2 * d_model, self.cfg.sem_dim, device=device, generator=gen, dtype=torch.float32)
         self.P_sem = F.normalize(proj_sem, p=2, dim=0, eps=1e-8)
 
         proj_kwta = torch.randn(2 * d_model, self.cfg.kwta_dim, device=device, generator=gen, dtype=torch.float32)
         self.P_kwta = F.normalize(proj_kwta, p=2, dim=0, eps=1e-8)
 
-        # 18-bit BPE token paketleme (`151,936 < 2^18 = 262,144`): 3 token = 54 bit < 63 bit pozitif int64!
+        # 18-bit BPE token packing (`151,936 < 2^18 = 262,144`): 3 tokens = 54 bits < 63-bit positive int64!
         self.shifts_tok3 = torch.tensor([0, 18, 36], device=device, dtype=torch.int64)
         mask62 = (1 << 62) - 1
         p5, c5 = [], 1
@@ -244,14 +245,14 @@ class TokenEphemeralEngineV3:
         self.reset()
 
     def reset(self) -> None:
-        # Aktif-sözlük hızlı ağırlıkları
+        # Active-vocabulary fast weights
         self.max_act = 4096
         self.W_sp = torch.zeros(self.cfg.kwta_dim, self.max_act, device=self.device, dtype=torch.float16)
         self.b_act = torch.zeros(self.max_act, device=self.device, dtype=torch.float32)
         self.active_ids = torch.empty((0,), device=self.device, dtype=torch.long)
         self.tok2act = torch.full((self.vocab_size,), -1, device=self.device, dtype=torch.int32)
 
-        # Epizodik dış hafıza (token + anlamsal)
+        # Episodic external memory (token + semantic)
         self.past_tokens: Optional[torch.Tensor] = None
         self._w3_c_past: Optional[torch.Tensor] = None
         self._k1_c_past: Optional[torch.Tensor] = None
@@ -260,13 +261,13 @@ class TokenEphemeralEngineV3:
         self._ks_cat: Optional[torch.Tensor] = None
         self._pending_keys: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
-        # Çevrimiçi Bayesçi uzman ağırlıkları
+        # Online Bayesian expert weights
         self.expert_log_w = torch.log(
             torch.tensor([0.15, 0.20, 0.38, 0.27], device=self.device, dtype=torch.float32)
         )
         self._last_tail_experts: Optional[Tuple[torch.Tensor, float]] = None
 
-        # QA için saklanan ham doküman dilimleri (yalnızca oturum içi, makale bitince silinir)
+        # Raw document spans retained for QA (session-local only; wiped upon article completion)
         self.episodic_spans: List[Tuple[torch.Tensor, torch.Tensor]] = []  # (mean_k_sem [512], token_ids [L_span])
 
     def clear(self) -> None:
@@ -277,7 +278,7 @@ class TokenEphemeralEngineV3:
         self, h_mid: torch.Tensor, h_final: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        h_mid, h_final: [T, d_model] -> k_sem: [T, d_model] (doğal lm_head hizalı uzay, 0 JL kaybı!),
+        h_mid, h_final: [T, d_model] -> k_sem: [T, d_model] (native lm_head-aligned space, 0 JL distortion!),
                                         s_t:   [T, kwta_dim]
         """
         nm = F.layer_norm(h_mid.float(), (self.d_model,))
@@ -285,7 +286,7 @@ class TokenEphemeralEngineV3:
         nm = F.normalize(nm - self.mu_mid, p=2, dim=-1, eps=1e-6)
         joint = F.normalize(torch.cat([0.55 * nm, 1.00 * nf], dim=-1), p=2, dim=-1, eps=1e-6)
 
-        # Doğrudan lm_head öncesi son RMSNorm uzayı (nf: [T, d_model]) en keskin anlamsal kNN sinyalini verir!
+        # Final pre-lm_head RMSNorm space (`nf: [T, d_model]`) provides the sharpest semantic kNN signal!
         k_sem = nf
         z = F.relu(joint @ self.P_kwta)
         topv, topi = torch.topk(z, k=self.cfg.kwta_k, dim=-1)
@@ -333,7 +334,7 @@ class TokenEphemeralEngineV3:
         if m_act == 0:
             return
 
-        local_y = self.tok2act[y_blk].long()  # [B_len], -1 olabilir mi? Kapasite dolmadıysa >= 0
+        local_y = self.tok2act[y_blk].long()  # [B_len], >= 0 unless active-vocab capacity is saturated
         valid = local_y >= 0
         if not torch.any(valid):
             return
@@ -403,7 +404,7 @@ class TokenEphemeralEngineV3:
     def _pack_token_suffix_keys(
         self, x_curr: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """18-bit kayıpsız 3-token sonek (`w3_q, w3_c`) + `k1` ön filtre + 5-token hash (`k5`)."""
+        """18-bit lossless 3-token suffix (`w3_q, w3_c`) + `k1` prefilter + 5-token hash (`k5`)."""
         T = x_curr.shape[0]
         if self.past_tokens is not None and self.past_tokens.shape[0] > 0:
             ctx_len = min(4, self.past_tokens.shape[0])
@@ -418,7 +419,7 @@ class TokenEphemeralEngineV3:
         t_ex = sub_seq.long()
         mask62 = (1 << 62) - 1
 
-        # Başlangıç sınır koruması: 262143 != 262142 (her ikisi de < 2^18 ve gerçek token ID'lerinden ayrık!)
+        # Start-boundary sentinel guard: 262143 != 262142 (both < 2^18 and disjoint from valid token IDs!)
         need_pad = max(0, 2 - (n_past_total - ctx_len))
         if need_pad > 0:
             pq = torch.full((need_pad,), 262143, device=self.device, dtype=torch.int64)
@@ -468,11 +469,11 @@ class TokenEphemeralEngineV3:
         if float(n_tot.max().item()) <= 1e-8:
             return p_prior
 
-        # Seyrek Gini hesabı + yoğun olasılık birleştirme (151,936 sözlükte hızlı!)
+        # Sparse Gini calculation + dense probability blending (fast over 151,936 vocab!)
         p_out = p_prior.clone()
         active_rows = torch.nonzero(n_tot.squeeze(-1) > 1e-8, as_tuple=True)[0]
 
-        # Sadece eşleşmesi olan satırlar için [T_hit, V] oluştur -> %80+ bellek tasarrufu!
+        # Allocate [T_hit, V] strictly for rows with matches -> 80%+ memory savings!
         row_remap = torch.full((T,), -1, device=self.device, dtype=torch.long)
         row_remap[active_rows] = torch.arange(active_rows.numel(), device=self.device, dtype=torch.long)
         local_r = row_remap[hit_rows]
@@ -495,7 +496,7 @@ class TokenEphemeralEngineV3:
 
     @torch.no_grad()
     def _update_bma(self, exp_probs_true: torch.Tensor, eta: float) -> None:
-        """exp_probs_true: [4, M] (gerçek hedef token'ın 4 uzmandaki olasılığı)."""
+        """exp_probs_true: [4, M] (likelihood of the ground-truth target token under each of the 4 experts)."""
         if exp_probs_true.shape[1] == 0 or eta <= 0.0:
             return
         ll = torch.log(exp_probs_true.clamp_min(1e-12)).sum(dim=-1)
@@ -535,7 +536,7 @@ class TokenEphemeralEngineV3:
         s_c = torch.arange(0, n_cand, device=self.device).unsqueeze(0)
         causal_ok = s_c < g_q
 
-        # --- Uzman 1: Çok-Katmanlı Uzlaşısal Anlamsal kNN ---
+        # --- Expert 1: Multi-Layer Consensus Semantic kNN ---
         if len(self.k_sem_chunks) > 0:
             if self._ks_cat is None:
                 self._ks_cat = torch.cat(self.k_sem_chunks, dim=0)
@@ -563,7 +564,7 @@ class TokenEphemeralEngineV3:
         )
         p_sem = (1.0 - lam_sem) * p_base + lam_sem * p_sem_knn
 
-        # --- Uzman 2 & 3: 18-Bit Kayıpsız Token-LCS (1, 2, 3, 5 BPE Token) Pitman-Yor ---
+        # --- Experts 2 & 3: 18-Bit Lossless Token-LCS (1, 2, 3, 5 BPE Tokens) Pitman-Yor ---
         if n_past > 0:
             assert self._k1_c_past is not None and self._w3_c_past is not None and self._k5_past is not None
             k1_cand = torch.cat([self._k1_c_past, k1_c_cur[:-1]], dim=0) if T > 1 else self._k1_c_past
@@ -604,7 +605,7 @@ class TokenEphemeralEngineV3:
             self._last_tail_experts = None
             return p_out
 
-        # 64-token mikro-bloklarla nedensel BMA yönlendirme (151Kx4 tam tensörü saklamadan hafif hesaplama!)
+        # Causal BMA routing over 64-token micro-blocks (lightweight computation without storing full 151Kx4 tensor!)
         p_out = torch.empty_like(p_base)
         m = self.cfg.micro_len
         tail_start = 0
@@ -631,7 +632,7 @@ class TokenEphemeralEngineV3:
             else:
                 tail_start = start
 
-        # Sadece son kuyruğun 4 uzman dilimini sakla (T_tail <= 64)
+        # Retain only the final tail slice of the 4 experts (T_tail <= 64)
         self._last_tail_experts = (
             torch.stack([
                 p_base[tail_start:T],
@@ -698,8 +699,8 @@ class TokenEphemeralEngineV3:
         top_m: int = 3,
     ) -> List[torch.Tensor]:
         """
-        Donmuş-anahtarlı hibrit epizodik geri-çağırma (0-Backprop, 0 Parametre):
-        Anlamsal kosinüs benzerliği (`q_sem_vec`) + doküman-içi nadir BPE token IDF örtüşmesi.
+        Frozen-key hybrid episodic retrieval (0-Backprop, 0 Parameters):
+        Semantic cosine similarity (`q_sem_vec`) + intra-document rare BPE token IDF overlap.
         """
         if not self.episodic_spans:
             return []
@@ -707,7 +708,7 @@ class TokenEphemeralEngineV3:
         sem_sims = bank_vecs @ F.normalize(q_sem_vec.float(), p=2, dim=-1, eps=1e-6)  # [N_sp]
 
         if q_token_ids:
-            # Doküman içindeki nadir token'lara yüksek ağırlık ver (IDF benzeri 0-BP skor)
+            # Assign high weight to rare intra-document tokens (IDF-like 0-BP score)
             df_counts: Dict[int, int] = {}
             span_sets: List[set] = []
             for _, sp_toks in self.episodic_spans:
@@ -720,7 +721,7 @@ class TokenEphemeralEngineV3:
             lex_scores = []
             for st in span_sets:
                 ov = q_set & st
-                # Sadece dokümanın her diliminde geçmeyen (ayırıcı) token'ları say
+                # Count only discriminative tokens that do not appear in nearly every span
                 sc = sum(math.log(1.0 + n_sp / float(df_counts[t])) for t in ov if df_counts[t] < max(2, (n_sp * 2) // 3))
                 lex_scores.append(sc)
             lex_t = torch.tensor(lex_scores, device=self.device, dtype=torch.float32)
@@ -740,16 +741,16 @@ class TokenEphemeralEngineV3:
         self,
         next_logits: torch.Tensor,   # [1, V]
         ks_step: torch.Tensor,       # [1, d_model]
-        gen_history: List[int],      # Şu ana kadar yanıtta üretilen token ID'leri
+        gen_history: List[int],      # Token IDs generated so far in the response
         stop_ids: Tuple[int, ...] = (),
     ) -> torch.Tensor:
         """
-        Soru-cevap otoregresif kod çözme adımı için halüsinasyon-önleyici 0-BP olasılık füzyonu:
-        - Eğer çekirdek model bitiş token'ı (`<|im_end|>`, `eos`) üretmek istiyorsa VEYA
-          zaten yüksek güvenle (`max_p > 0.72`) karar vermişse ASLA müdahale etmez (böylece
-          varlık bittikten sonra cümlenin geri kalanını kopyalamayı anında keser!).
-        - Model bir kod/isim/numara içinde kararsız kaldığında (`max_p <= 0.72` ve son >=2
-          token dokümandaki bir teknik varlıkla eşleştiğinde) kesin doküman sonekini güçlendirir.
+        Anti-hallucination 0-BP probability fusion for autoregressive QA decoding steps:
+        - If the backbone wants to emit a stop token (`<|im_end|>`, `eos`) OR has already
+          decided with high confidence (`max_p > 0.72`), NEVER intervene (immediately halting
+          verbatim continuation once an entity finishes!).
+        - When the model is uncertain inside a code/name/numeral (`max_p <= 0.72` and the last
+          >=2 tokens match a technical entity in the document), reinforces the exact document suffix.
         """
         p_base = F.softmax(next_logits.float(), dim=-1)  # [1, V]
         top_prob, top_tok = torch.max(p_base[0], dim=-1)
@@ -780,7 +781,7 @@ class TokenEphemeralEngineV3:
         rows = torch.zeros_like(idx_m2)
         vals = v_cand[idx_m2]
         p_fused = self._sparse_py_posterior(p_base, rows, vals, weights, alpha_scale=1.8, beta_div=1.8)
-        # Bitiş token olasılıklarını asla düşürme
+        # Never suppress stop-token probabilities
         for sid in stop_ids:
             if 0 <= sid < p_fused.shape[-1]:
                 p_fused[0, sid] = torch.maximum(p_fused[0, sid], p_base[0, sid])
@@ -788,7 +789,7 @@ class TokenEphemeralEngineV3:
 
 
 # ---------------------------------------------------------------------------
-# 3. Görev 1: WikiText-2 Uzun Görülmemiş Makale Token Perplexity & Nedensellik Kanıtı
+# 3. Task 1: WikiText-2 Long Unseen Article Token Perplexity & Causality Proof
 # ---------------------------------------------------------------------------
 
 def tokenize_with_oov_mask(
@@ -797,14 +798,14 @@ def tokenize_with_oov_mask(
     seen_words: set,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Metni BPE token'larına çevirir ve her token için eğitimde görülmemiş/nadir kelimelere
-    karşılık gelip gelmediğini gösteren `oov_token_mask` üretir.
+    Tokenizes text into BPE tokens and produces a boolean `oov_token_mask` indicating
+    whether each token overlaps a rare/unseen word absent from the training vocabulary.
     """
     enc = tokenizer(text, return_offsets_mapping=True, add_special_tokens=False)
     input_ids = np.array(enc["input_ids"], dtype=np.int64)
     offsets = enc["offset_mapping"]
 
-    # Karakter düzeyinde OOV maskesi
+    # Character-level OOV mask
     char_oov = np.zeros(len(text), dtype=bool)
     for m in re.finditer(r"[A-Za-z0-9]+", text):
         w_low = m.group(0).lower().encode("utf-8")
@@ -830,9 +831,8 @@ def eval_llm_perplexity_on_articles(
     device: torch.device = torch.device("cuda"),
 ) -> Dict[str, object]:
     """
-    Kesintisiz kayan bağlam penceresi (`window_len=256, stride=128` BPE token) ile
-    hem statik LLM'i hem 0-Backprop Geçici Hafıza motorunu birebir aynı hedef token'lar
-    üzerinde değerlendirir.
+    Evaluates both the static LLM and the 0-Backprop Ephemeral Memory engine over identical
+    target tokens using a continuous sliding context window (`window_len=256, stride=128` BPE tokens).
     """
     hook = DualLayerHookCapture(model) if ephemeral_engine is not None else None
 
@@ -898,7 +898,7 @@ def eval_llm_perplexity_on_articles(
                     p_true = probs_k.gather(-1, yk.unsqueeze(-1)).squeeze(-1).clamp_min(1e-12)
                     nll_k = -torch.log(p_true)
 
-                    # Sıkı nedensellik: ölçüm bittikten sonra dilim sonu güncellemesi
+                    # Strict causality: update the chunk tail only after NLL evaluation completes
                     if use_kwta:
                         ephemeral_engine.finish_kwta_tail(logits_win, st_k, yk, tail_s)
                     ephemeral_engine.commit_chunk(xk, ks_k, yk)
@@ -955,7 +955,7 @@ def verify_llm_token_causality(
     engine: TokenEphemeralEngineV3,
     device: torch.device,
 ) -> float:
-    """Gelecek token'ları rastgele değiştirerek v3 motorunun 0 gelecek sızıntısını kanıtlar."""
+    """Proves 0 future leakage in the v3 engine by randomly perturbing future tokens."""
     hook = DualLayerHookCapture(model)
     rng = np.random.default_rng(2028)
     base_ids = np.array([151644, 785, 12456, 8921, 3412, 12456, 8921, 3412, 991, 4421] * 30, dtype=np.int64)[:260]
@@ -973,7 +973,7 @@ def verify_llm_token_causality(
             ks, st = engine.encode_dual_states(hook.h_mid[0], hook.h_final[0])
             ladp, ts = engine.predict_and_stream_kwta(lw, st, xg[ps:pe])
             pk = engine.fuse_causal_probs(ladp, ks, xg[ps:pe], use_bma=True)
-            # İlk 32 token ID olasılığını ve argmax olasılığını kontrol et
+            # Check probabilities across the first 64 token IDs
             probs_selected.append(pk[:, :64].cpu().numpy())
             engine.finish_kwta_tail(lw, st, yg[ps:pe], ts)
             engine.commit_chunk(xg[ps:pe], ks, yg[ps:pe])
@@ -992,22 +992,22 @@ def verify_llm_token_causality(
     finally:
         hook.remove()
 
-    assert max_diff < 1e-4, f"LLM token nedensellik ihlali: {max_diff}"
+    assert max_diff < 1e-4, f"LLM token causality violation: {max_diff}"
     return max_diff
 
 
 # ---------------------------------------------------------------------------
-# 4. Görev 2: Sızıntısız Gerçek Soru-Cevap & Çok-Adımlı Akıl Yürütme Benchmark'ı
+# 4. Task 2: Leak-Free Grounded Question Answering & Multi-Hop Reasoning Benchmark
 # ---------------------------------------------------------------------------
 
 def build_unseen_qa_reasoning_suite() -> List[Dict[str, object]]:
     """
-    Modelin ön-eğitim ağırlıklarından ezbere bilemeyeceği (kurmaca/özel teknik kodlar,
-    sayısal ölçümler ve çok-adımlı bağımlılıklar içeren) 6 zengin teknik/bilimsel rapor
-    ve toplam 24 zorlu Soru-Cevap çifti (hem tekil hassas gerçek hem 2-3 adımlı çıkarım!).
-    Her rapor ~900-1,200 kelime (~1,300-1,600 token) uzunluğundadır; erken bölümler
-    sınırlı KV-penceresi (`kv_budget = 384` token) testinde pencere dışında kalır,
-    tam bağlam (`Full-KV`) testinde ise her iki modelin de tam KV-cache'indedir.
+    6 rich technical/scientific dossiers containing synthetic/bespoke technical codes,
+    numerical measurements, and multi-hop dependencies impossible to memorize during
+    pretraining, totaling 24 challenging QA pairs (both exact factual recall and 2-3 hop inference!).
+    Each dossier spans ~900-1,200 words (~1,300-1,600 tokens); early sections fall outside
+    the local window in the bounded KV-window (`kv_budget = 384` tokens) test while residing
+    fully inside both models' KV cache in the `Full-KV` test.
     """
     filler_a = (
         " Standard calibration procedures were maintained throughout all auxiliary telemetry cycles. "
@@ -1294,7 +1294,7 @@ def build_unseen_qa_reasoning_suite() -> List[Dict[str, object]]:
 
 
 def extract_final_answer(raw_pred: str) -> str:
-    """`Final Answer:` satırını ayıklar; yoksa son anlamlı satırı döndürür."""
+    """Extracts the `Final Answer:` line; falls back to the last non-empty line."""
     text = raw_pred.strip()
     m = re.search(r"final\s*answer\s*:\s*(.+)", text, flags=re.IGNORECASE)
     if m:
@@ -1316,9 +1316,9 @@ def normalize_answer_str(s: str) -> str:
 
 def score_qa_prediction(pred: str, gold_list: List[str]) -> Tuple[float, float]:
     """
-    Döndürür: (exact_or_substring_acc, token_f1)
-    Kısa kesin yanıt isteminde model tam yanıtı verirse veya doğru varlık/sayıyı
-    ilk cümlesinde net içerirse eşleşme puanlanır; F1 standart kelime örtüşmesidir.
+    Returns: (exact_or_substring_acc, token_f1)
+    Under the concise exact-answer prompt, awards EM if the model outputs the exact answer
+    or unambiguously includes the ground-truth entity/numeral on the answer line; F1 is standard token overlap.
     """
     p_norm = normalize_answer_str(pred)
     best_em = 0.0
@@ -1345,7 +1345,7 @@ def score_qa_prediction(pred: str, gold_list: List[str]) -> Tuple[float, float]:
         elif not common:
             f1 = 0.0
         else:
-            # Çoklu geçiş sayımı
+            # Multiset token overlap count
             c_cnt = sum(min(p_toks.count(w), g_toks.count(w)) for w in common)
             prec = c_cnt / len(p_toks)
             rec = c_cnt / len(g_toks)
@@ -1394,7 +1394,7 @@ def greedy_decode_static_or_ephemeral(
     hook: Optional[DualLayerHookCapture] = None,
 ) -> str:
     """
-    Deterministik (greedy) otoregresif yanıt üretimi.
+    Deterministic (greedy) autoregressive answer generation.
     """
     eos_id = tokenizer.eos_token_id
     im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
@@ -1422,7 +1422,7 @@ def greedy_decode_static_or_ephemeral(
         generated.append(tok_id)
 
         dec_so_far = tokenizer.decode(generated, skip_special_tokens=True)
-        # `Final Answer: ... \n` tamamlandıysa dur
+        # Stop once `Final Answer: ... \n` is complete
         m_fa = re.search(r"final\s*answer\s*:\s*([^\n]+)\n", dec_so_far, flags=re.IGNORECASE)
         if m_fa and len(m_fa.group(1).strip()) >= 1:
             break
@@ -1447,11 +1447,11 @@ def evaluate_qa_suite(
 ) -> Dict[str, object]:
     """
     mode:
-      - `full_kv_static`:     Tam doküman KV-cache içinde, statik üretim.
-      - `full_kv_ephemeral`:  Tam doküman okunarak 0-BP Geçici Hafıza doldurulur + üretimde hafıza füzyonu.
-      - `bounded_kv_static`:  Uzun dokümanda yalnızca son `kv_budget_tokens` token KV-cache'te kalır (erken kısım silinir).
-      - `bounded_kv_ephemeral`: Doküman dilim-dilim okunup KV-cache silinir; YALNIZCA 0-BP Geçici Hafıza
-                                (donmuş-anahtarlı epizodik span geri-çağırma + üretim füzyonu) ile yanıtlanır!
+      - `full_kv_static`:       Full document in KV cache, static decoding.
+      - `full_kv_ephemeral`:    Full document ingested into 0-BP Ephemeral Memory + memory fusion during decoding.
+      - `bounded_kv_static`:    Only the trailing `kv_budget_tokens` remain in KV cache (early sections evicted).
+      - `bounded_kv_ephemeral`: Document ingested chunk-by-chunk and KV cache evicted; answered strictly via
+                                0-BP Ephemeral Memory (frozen-key episodic span retrieval + decoding fusion)!
     """
     use_ephem = "ephemeral" in mode
     bounded = "bounded_kv" in mode
@@ -1469,7 +1469,7 @@ def evaluate_qa_suite(
             doc_ids = tokenizer(doc_text, add_special_tokens=False)["input_ids"]
             doc_tensor = torch.tensor(doc_ids, device=device, dtype=torch.long)
 
-            # Eğer ephemeral moddaysak, dokümanı nedensel dilimler halinde okuyup 0-BP belleğe yaz
+            # In ephemeral mode, stream the document in causal chunks into 0-BP memory
             if use_ephem:
                 assert ephemeral_engine is not None and hook is not None
                 ephemeral_engine.reset()
@@ -1495,13 +1495,13 @@ def evaluate_qa_suite(
                 if not bounded:
                     ctx_str = doc_text
                 else:
-                    # Sınırlı KV bütçesi: dokümanın yalnızca son `kv_budget_tokens` token'ı doğrudan pencerede kalır!
+                    # Bounded KV budget: only the trailing `kv_budget_tokens` of the document stay directly in window!
                     tail_ids = doc_ids[-kv_budget_tokens:]
                     tail_text = tokenizer.decode(tail_ids, skip_special_tokens=True)
                     if not use_ephem:
                         ctx_str = "[...earlier sections evicted from KV cache...]\n" + tail_text
                     else:
-                        # Donmuş çekirdeğin soru temsili (`q_sem`) ile geçici epizodik bankadan en ilgili 2 dilimi çağır!
+                        # Recall top relevant spans from the ephemeral episodic bank using the frozen backbone's query representation (`q_sem`)!
                         assert ephemeral_engine is not None and hook is not None
                         q_raw_ids = tokenizer(q_str, add_special_tokens=False)["input_ids"]
                         q_ids = torch.tensor(q_raw_ids, device=device, dtype=torch.long)
@@ -1514,7 +1514,7 @@ def evaluate_qa_suite(
                         recalled_text = "\n---\n".join(
                             tokenizer.decode(sp.tolist(), skip_special_tokens=True) for sp in recalled_spans
                         )
-                        # Toplam bağlam bütçesini adil tutmak için geri-çağrılan pasajlar + son kuyruk <= kv_budget_tokens!
+                        # Enforce strict parity on total context budget: recalled spans + trailing tail <= kv_budget_tokens!
                         rec_ids = tokenizer(recalled_text, add_special_tokens=False)["input_ids"][: (kv_budget_tokens * 3) // 4]
                         rem_budget = max(64, kv_budget_tokens - len(rec_ids))
                         comb_text = (
@@ -1553,7 +1553,7 @@ def evaluate_qa_suite(
                     "type": q_type,
                 })
 
-            # Doküman sonu tam erime!
+            # Complete ephemeral wipe at document boundary!
             if use_ephem and ephemeral_engine is not None:
                 ephemeral_engine.clear()
     finally:
@@ -1573,7 +1573,7 @@ def evaluate_qa_suite(
 
 
 # ---------------------------------------------------------------------------
-# 5. Grafik Üretimi (`results/llm_ephemeral_qa_bench.png`)
+# 5. Plot Generation (`results/llm_ephemeral_qa_bench.png`)
 # ---------------------------------------------------------------------------
 
 def save_llm_benchmark_plot(
@@ -1584,11 +1584,11 @@ def save_llm_benchmark_plot(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.5, 6.4), dpi=180)
 
-    # Sol Grafik: WikiText-2 Test Genel PPL vs OOV PPL
+    # Left Panel: WikiText-2 Test Overall PPL vs. OOV PPL
     ppl_keys = ["1.7B_Static", "4B_Static", "1.7B_Ephem_0BP"]
     ppl_labels = [
-        "Qwen3-1.7B\n(Donmuş Statik)",
-        "Qwen3-4B\n(2x+ Büyük Statik)",
+        "Qwen3-1.7B\n(Frozen Static)",
+        "Qwen3-4B\n(2x+ Larger Static)",
         "Qwen3-1.7B +\nEphemeral v3 (0-BP)",
     ]
     gen_ppls = [float(ppl_res[k]["ppl"]) for k in ppl_keys]
@@ -1596,10 +1596,10 @@ def save_llm_benchmark_plot(
 
     xp = np.arange(len(ppl_keys))
     w = 0.34
-    b1 = ax1.bar(xp - w / 2, gen_ppls, w, label="Genel Token Perplexity (Düşük Daha İyi)", color="#1e293b", alpha=0.92)
-    b2 = ax1.bar(xp + w / 2, oov_ppls, w, label="Yeni/Nadir Varlık (OOV) Perplexity (Düşük Daha İyi)", color="#dc2626", alpha=0.90)
+    b1 = ax1.bar(xp - w / 2, gen_ppls, w, label="Overall Token Perplexity (Lower is Better)", color="#1e293b", alpha=0.92)
+    b2 = ax1.bar(xp + w / 2, oov_ppls, w, label="Rare / OOV Entity Perplexity (Lower is Better)", color="#dc2626", alpha=0.90)
 
-    ax1.set_title("WikiText-2 Görülmemiş Uzun Makaleler — Perplexity (Düşük Daha İyi)", fontsize=11.5, fontweight="bold")
+    ax1.set_title("WikiText-2 Unseen Long Articles — Perplexity (Lower is Better)", fontsize=11.5, fontweight="bold")
     ax1.set_ylabel("Token Perplexity (PPL)", fontsize=10.5)
     ax1.set_xticks(xp)
     ax1.set_xticklabels(ppl_labels, fontsize=9.5)
@@ -1621,7 +1621,7 @@ def save_llm_benchmark_plot(
                 fontweight="bold",
             )
 
-    # Sağ Grafik: Gerçek Soru-Cevap & Çok-Adımlı Akıl Yürütme Doğruluğu (% EM ve % F1)
+    # Right Panel: Grounded QA & Multi-Hop Reasoning Accuracy (% EM and % F1)
     qa_keys = [
         "1.7B_BoundedKV",
         "4B_BoundedKV",
@@ -1631,23 +1631,23 @@ def save_llm_benchmark_plot(
         "1.7B_Ephem_FullKV",
     ]
     qa_labels = [
-        "1.7B Statik\n(Sınırlı-KV)",
-        "4B Statik\n(Sınırlı-KV)",
-        "1.7B+Ephem\n(Sınırlı-KV 0-BP)",
-        "1.7B Statik\n(Tam-KV)",
-        "4B Statik\n(Tam-KV)",
-        "1.7B+Ephem\n(Tam-KV 0-BP)",
+        "1.7B Static\n(Bounded-KV)",
+        "4B Static\n(Bounded-KV)",
+        "1.7B+Ephem\n(Bounded-KV 0-BP)",
+        "1.7B Static\n(Full-KV)",
+        "4B Static\n(Full-KV)",
+        "1.7B+Ephem\n(Full-KV 0-BP)",
     ]
     em_vals = [float(qa_res[k]["em"]) for k in qa_keys]
     f1_vals = [float(qa_res[k]["f1"]) for k in qa_keys]
 
     xq = np.arange(len(qa_keys))
     wq = 0.36
-    q1 = ax2.bar(xq - wq / 2, em_vals, wq, label="Kesin Doğruluk (% Exact Match - Yüksek Daha İyi)", color="#2563eb", alpha=0.92)
-    q2 = ax2.bar(xq + wq / 2, f1_vals, wq, label="Kelime F1 Skoru (% Token F1 - Yüksek Daha İyi)", color="#10b981", alpha=0.90)
+    q1 = ax2.bar(xq - wq / 2, em_vals, wq, label="Exact Match (% EM - Higher is Better)", color="#2563eb", alpha=0.92)
+    q2 = ax2.bar(xq + wq / 2, f1_vals, wq, label="Token F1 Score (% F1 - Higher is Better)", color="#10b981", alpha=0.90)
 
-    ax2.set_title("Soru-Cevap & Çok-Adımlı Çıkarım Doğruluğu (% Yüksek Daha İyi)", fontsize=11.5, fontweight="bold")
-    ax2.set_ylabel("Doğruluk Skoru (%)", fontsize=10.5)
+    ax2.set_title("QA & Multi-Hop Reasoning Accuracy (% Higher is Better)", fontsize=11.5, fontweight="bold")
+    ax2.set_ylabel("Accuracy Score (%)", fontsize=10.5)
     ax2.set_xticks(xq)
     ax2.set_xticklabels(qa_labels, fontsize=8.5)
     ax2.set_ylim(0, 114)
@@ -1658,7 +1658,7 @@ def save_llm_benchmark_plot(
         for bar in bars:
             h = bar.get_height()
             ax2.annotate(
-                f"%{h:.1f}",
+                f"{h:.1f}%",
                 xy=(bar.get_x() + bar.get_width() / 2, h),
                 xytext=(0, 3),
                 textcoords="offset points",
@@ -1669,7 +1669,7 @@ def save_llm_benchmark_plot(
             )
 
     fig.suptitle(
-        "Orta-Boy Çekirdek Sıçraması: Donmuş Qwen3-1.7B + 0-Backprop Geçici Hafıza v3 vs Qwen3-4B",
+        "Mid-Size Backbone Leap: Frozen Qwen3-1.7B + 0-Backprop Ephemeral Memory v3 vs. Qwen3-4B",
         fontsize=13,
         fontweight="bold",
         y=0.99,
@@ -1680,7 +1680,7 @@ def save_llm_benchmark_plot(
 
 
 # ---------------------------------------------------------------------------
-# 6. Ana Akış
+# 6. Main Pipeline
 # ---------------------------------------------------------------------------
 
 def main() -> None:
@@ -1690,12 +1690,12 @@ def main() -> None:
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(description="Orta-Boy LLM (Qwen3-1.7B + 0-BP Ephemeral v3 vs Qwen3-4B) Benchmark")
+    parser = argparse.ArgumentParser(description="Mid-Size LLM (Qwen3-1.7B + 0-BP Ephemeral v3 vs. Qwen3-4B) Benchmark")
     parser.add_argument("--small_model", type=str, default="Qwen/Qwen3-1.7B")
     parser.add_argument("--large_model", type=str, default="Qwen/Qwen3-4B")
-    parser.add_argument("--wiki_articles", type=int, default=20, help="Değerlendirilecek uzun WikiText-2 test makalesi sayısı")
-    parser.add_argument("--kv_budget", type=int, default=384, help="Sınırlı-KV uzun doküman testinde tutulan yerel token bütçesi")
-    parser.add_argument("--smoke", action="store_true", help="Hızlı doğrulama modu (2 makale)")
+    parser.add_argument("--wiki_articles", type=int, default=20, help="Number of long WikiText-2 test articles to evaluate")
+    parser.add_argument("--kv_budget", type=int, default=384, help="Local token budget retained in the Bounded-KV long-document test")
+    parser.add_argument("--smoke", action="store_true", help="Fast smoke-test mode (2 articles)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -1704,14 +1704,14 @@ def main() -> None:
     root_dir = Path(__file__).resolve().parent
 
     print("=" * 110)
-    print(" ORTA-BOY AKIL YÜRÜTEN ÇEKİRDEK BENCHMARK'I — Qwen3-1.7B + 0-Backprop Geçici Hafıza v3 vs Qwen3-4B")
+    print(" MID-SIZE REASONING BACKBONE BENCHMARK — Qwen3-1.7B + 0-Backprop Ephemeral Memory v3 vs. Qwen3-4B")
     print("=" * 110)
-    print(f"Donanım     : {hw_str}")
-    print(f"Modeller    : Küçük Çekirdek = {args.small_model} | Büyük Statik Referans = {args.large_model}")
+    print(f"Hardware    : {hw_str}")
+    print(f"Models      : Small Backbone = {args.small_model} | Large Static Reference = {args.large_model}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.small_model)
 
-    # 1. WikiText-2 Test Makalelerini Hazırla (Sızıntısız)
+    # 1. Prepare WikiText-2 Test Articles (Zero Data Leakage)
     raw_splits = load_wikitext2_raw_lines(root_dir / "data_cache")
     train_raw = split_lines_into_articles(raw_splits["train"])
     test_raw = split_lines_into_articles(raw_splits["test"])
@@ -1722,7 +1722,7 @@ def main() -> None:
     articles_tok: List[Tuple[str, np.ndarray, np.ndarray]] = []
     for title, b_text in sorted_test:
         txt = b_text.decode("utf-8", errors="ignore")
-        # Çok uzun makalelerde ilk 2,048 BPE token'ı (~9-10 KB metin) değerlendir
+        # Evaluate the first 2,048 BPE tokens (~9-10 KB of text) on very long articles
         ids_np, oov_np = tokenize_with_oov_mask(txt, tokenizer, seen_words)
         if len(ids_np) >= 300:
             articles_tok.append((title, ids_np[:2049], oov_np[:2049]))
@@ -1732,15 +1732,15 @@ def main() -> None:
         qa_docs = qa_docs[:2]
 
     print(
-        f"Görevler    : (1) {len(articles_tok)} Uzun WikiText-2 Makalesi Token PPL | "
-        f"(2) {len(qa_docs)} Rapor / {sum(len(d['questions']) for d in qa_docs)} Çok-Adımlı & Hassas QA Sorusu"
+        f"Tasks       : (1) {len(articles_tok)} Long WikiText-2 Articles Token PPL | "
+        f"(2) {len(qa_docs)} Dossiers / {sum(len(d['questions']) for d in qa_docs)} Multi-Hop & Exact QA Questions"
     )
 
     ppl_results: Dict[str, Dict[str, object]] = {}
     qa_results: Dict[str, Dict[str, object]] = {}
 
     # =========================================================================
-    # AŞAMA 1: Donmuş Orta-Boy Çekirdek (`Qwen3-1.7B`) + 0-Backprop Geçici Hafıza v3
+    # STAGE 1: Frozen Mid-Size Backbone (`Qwen3-1.7B`) + 0-Backprop Ephemeral Memory v3
     # =========================================================================
     small_llm = load_frozen_hf_llm(args.small_model, device, dtype)
     small_fp = fingerprint_large_model(small_llm)
@@ -1753,7 +1753,7 @@ def main() -> None:
         device=device,
     )
 
-    # Train makalelerinden donmuş orta/son katman ortalama vektörlerini çıkar (0 sızıntı)
+    # Estimate frozen mid/final layer mean vectors from training articles (0 test leakage)
     with torch.no_grad():
         hook_init = DualLayerHookCapture(small_llm)
         tr_sample_txt = train_raw[0][1].decode("utf-8", errors="ignore")[:4000]
@@ -1763,89 +1763,89 @@ def main() -> None:
         engine_v3.mu_final = hook_init.h_final[0].float().mean(dim=0, keepdim=True)
         hook_init.remove()
 
-    # Mekanik Token Nedensellik Kanıtı
+    # Mechanical Token Causality Proof
     max_causal_diff = verify_llm_token_causality(small_llm, engine_v3, device)
-    print(f"  [Doğrulama] Mekanik Gelecek-Bozma Token Nedensellik Testi GEÇTİ! (max_diff={max_causal_diff:.8f})")
+    print(f"  [Verification] Mechanical Future-Perturbation Token Causality Test PASSED! (max_diff={max_causal_diff:.8f})")
 
-    print("\n--- [1/6] Qwen3-1.7B (Donmuş Statik) WikiText-2 PPL Ölçülüyor ---")
+    print("\n--- [1/6] Evaluating Qwen3-1.7B (Frozen Static) WikiText-2 PPL ---")
     ppl_results["1.7B_Static"] = eval_llm_perplexity_on_articles(
         small_llm, articles_tok, window_len=256, stride=128, ephemeral_engine=None, device=device
     )
     print(
-        f"  -> 1.7B Statik   : Genel PPL = {ppl_results['1.7B_Static']['ppl']:.3f} | "
-        f"Sıradan PPL = {ppl_results['1.7B_Static']['ord_ppl']:.3f} | "
+        f"  -> 1.7B Static   : Overall PPL = {ppl_results['1.7B_Static']['ppl']:.3f} | "
+        f"Ordinary PPL = {ppl_results['1.7B_Static']['ord_ppl']:.3f} | "
         f"OOV PPL = {ppl_results['1.7B_Static']['oov_ppl']:.3f}"
     )
 
-    print("\n--- [2/6] Qwen3-1.7B + Ephemeral v3 (0-Backprop) WikiText-2 PPL Ölçülüyor ---")
+    print("\n--- [2/6] Evaluating Qwen3-1.7B + Ephemeral v3 (0-Backprop) WikiText-2 PPL ---")
     ppl_results["1.7B_Ephem_0BP"] = eval_llm_perplexity_on_articles(
         small_llm, articles_tok, window_len=256, stride=128, ephemeral_engine=engine_v3, use_kwta=True, device=device
     )
     print(
-        f"  -> 1.7B+Ephem 0BP: Genel PPL = {ppl_results['1.7B_Ephem_0BP']['ppl']:.3f} | "
-        f"Sıradan PPL = {ppl_results['1.7B_Ephem_0BP']['ord_ppl']:.3f} | "
+        f"  -> 1.7B+Ephem 0BP: Overall PPL = {ppl_results['1.7B_Ephem_0BP']['ppl']:.3f} | "
+        f"Ordinary PPL = {ppl_results['1.7B_Ephem_0BP']['ord_ppl']:.3f} | "
         f"OOV PPL = {ppl_results['1.7B_Ephem_0BP']['oov_ppl']:.3f}"
     )
 
-    print("\n--- [3/6] Qwen3-1.7B Soru-Cevap & Akıl Yürütme Modları Ölçülüyor ---")
+    print("\n--- [3/6] Evaluating Qwen3-1.7B QA & Reasoning Modes ---")
     qa_results["1.7B_BoundedKV"] = evaluate_qa_suite(
         small_llm, tokenizer, qa_docs, mode="bounded_kv_static", device=device, kv_budget_tokens=args.kv_budget
     )
-    print(f"  -> 1.7B Statik (Sınırlı-KV)    : EM = %{qa_results['1.7B_BoundedKV']['em']:.1f} | F1 = %{qa_results['1.7B_BoundedKV']['f1']:.1f}")
+    print(f"  -> 1.7B Static (Bounded-KV)    : EM = {qa_results['1.7B_BoundedKV']['em']:.1f}% | F1 = {qa_results['1.7B_BoundedKV']['f1']:.1f}%")
 
     qa_results["1.7B_Ephem_BoundedKV"] = evaluate_qa_suite(
         small_llm, tokenizer, qa_docs, mode="bounded_kv_ephemeral", device=device,
         ephemeral_engine=engine_v3, kv_budget_tokens=args.kv_budget,
     )
-    print(f"  -> 1.7B+Ephem  (Sınırlı-KV 0BP): EM = %{qa_results['1.7B_Ephem_BoundedKV']['em']:.1f} | F1 = %{qa_results['1.7B_Ephem_BoundedKV']['f1']:.1f}")
+    print(f"  -> 1.7B+Ephem  (Bounded-KV 0BP): EM = {qa_results['1.7B_Ephem_BoundedKV']['em']:.1f}% | F1 = {qa_results['1.7B_Ephem_BoundedKV']['f1']:.1f}%")
 
     qa_results["1.7B_FullKV"] = evaluate_qa_suite(
         small_llm, tokenizer, qa_docs, mode="full_kv_static", device=device, kv_budget_tokens=args.kv_budget
     )
-    print(f"  -> 1.7B Statik (Tam-KV)        : EM = %{qa_results['1.7B_FullKV']['em']:.1f} | F1 = %{qa_results['1.7B_FullKV']['f1']:.1f}")
+    print(f"  -> 1.7B Static (Full-KV)       : EM = {qa_results['1.7B_FullKV']['em']:.1f}% | F1 = {qa_results['1.7B_FullKV']['f1']:.1f}%")
 
     qa_results["1.7B_Ephem_FullKV"] = evaluate_qa_suite(
         small_llm, tokenizer, qa_docs, mode="full_kv_ephemeral", device=device,
         ephemeral_engine=engine_v3, kv_budget_tokens=args.kv_budget,
     )
-    print(f"  -> 1.7B+Ephem  (Tam-KV 0BP)    : EM = %{qa_results['1.7B_Ephem_FullKV']['em']:.1f} | F1 = %{qa_results['1.7B_Ephem_FullKV']['f1']:.1f}")
+    print(f"  -> 1.7B+Ephem  (Full-KV 0BP)   : EM = {qa_results['1.7B_Ephem_FullKV']['em']:.1f}% | F1 = {qa_results['1.7B_Ephem_FullKV']['f1']:.1f}%")
 
-    # 2.03 Milyar Parametrede Sıfır Ağırlık Kayması Doğrulaması!
+    # Zero Weight Drift Verification across 2.03B Parameters!
     small_drift = verify_zero_drift_large_model(small_llm, small_fp)
-    assert small_drift == 0.0, f"HATA: Qwen3-1.7B ağırlıklarında kayma oluştu: {small_drift}"
-    print(f"  [Sıfır Kayma Garantisi] Qwen3-1.7B (2.03B param) Erime Kayması = {small_drift:.6f}")
+    assert small_drift == 0.0, f"ERROR: Weight drift detected in Qwen3-1.7B: {small_drift}"
+    print(f"  [Zero-Drift Guarantee] Qwen3-1.7B (2.03B params) Post-Reset Drift = {small_drift:.6f}")
 
-    # VRAM'i 4B model için tamamen boşalt
+    # Release VRAM completely ahead of loading the 4B model
     del small_llm, engine_v3
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
     # =========================================================================
-    # AŞAMA 2: Büyük Statik Referans LLM (`Qwen3-4B`)
+    # STAGE 2: Large Static Reference LLM (`Qwen3-4B`)
     # =========================================================================
     large_llm = load_frozen_hf_llm(args.large_model, device, dtype)
 
-    print("\n--- [5/6] Qwen3-4B (Büyük Statik Referans) WikiText-2 PPL Ölçülüyor ---")
+    print("\n--- [5/6] Evaluating Qwen3-4B (Large Static Reference) WikiText-2 PPL ---")
     ppl_results["4B_Static"] = eval_llm_perplexity_on_articles(
         large_llm, articles_tok, window_len=256, stride=128, ephemeral_engine=None, device=device
     )
     print(
-        f"  -> 4B Statik     : Genel PPL = {ppl_results['4B_Static']['ppl']:.3f} | "
-        f"Sıradan PPL = {ppl_results['4B_Static']['ord_ppl']:.3f} | "
+        f"  -> 4B Static     : Overall PPL = {ppl_results['4B_Static']['ppl']:.3f} | "
+        f"Ordinary PPL = {ppl_results['4B_Static']['ord_ppl']:.3f} | "
         f"OOV PPL = {ppl_results['4B_Static']['oov_ppl']:.3f}"
     )
 
-    print("\n--- [6/6] Qwen3-4B Soru-Cevap & Akıl Yürütme Modları Ölçülüyor ---")
+    print("\n--- [6/6] Evaluating Qwen3-4B QA & Reasoning Modes ---")
     qa_results["4B_BoundedKV"] = evaluate_qa_suite(
         large_llm, tokenizer, qa_docs, mode="bounded_kv_static", device=device, kv_budget_tokens=args.kv_budget
     )
-    print(f"  -> 4B Statik   (Sınırlı-KV)    : EM = %{qa_results['4B_BoundedKV']['em']:.1f} | F1 = %{qa_results['4B_BoundedKV']['f1']:.1f}")
+    print(f"  -> 4B Static   (Bounded-KV)    : EM = {qa_results['4B_BoundedKV']['em']:.1f}% | F1 = {qa_results['4B_BoundedKV']['f1']:.1f}%")
 
     qa_results["4B_FullKV"] = evaluate_qa_suite(
         large_llm, tokenizer, qa_docs, mode="full_kv_static", device=device, kv_budget_tokens=args.kv_budget
     )
-    print(f"  -> 4B Statik   (Tam-KV)        : EM = %{qa_results['4B_FullKV']['em']:.1f} | F1 = %{qa_results['4B_FullKV']['f1']:.1f}")
+    print(f"  -> 4B Static   (Full-KV)       : EM = {qa_results['4B_FullKV']['em']:.1f}% | F1 = {qa_results['4B_FullKV']['f1']:.1f}%")
 
     del large_llm
     gc.collect()
@@ -1853,7 +1853,7 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     # =========================================================================
-    # NİHAİ TABLOLAR VE RÖNTGEN RAPORU
+    # FINAL SUMMARY TABLES & X-RAY DIAGNOSTIC REPORT
     # =========================================================================
     n_arts_done = len(ppl_results["1.7B_Static"]["per_art_nll"])  # type: ignore[arg-type]
     ephem_beats_4b = sum(
@@ -1866,56 +1866,56 @@ def main() -> None:
     )
 
     print("\n" + "=" * 116)
-    print(" TABLO 1 — UZUN GÖRÜLMEMİŞ WIKIPEDIA MAKALELERİ TOKEN PERPLEXITY (Düşük Daha İyi, Birebir Aynı Tokenizer)")
+    print(" TABLE 1 — LONG UNSEEN WIKIPEDIA ARTICLES TOKEN PERPLEXITY (Lower is Better, Identical Tokenizer)")
     print("=" * 116)
     print(
-        f"{'Sistem':<28} | {'Genel PPL':>10} | {'Sıradan PPL':>12} | "
-        f"{'Yeni(OOV) PPL':>14} | {'Hız (ms/mak)':>13} | {'>Qwen3-4B Galibiyet':>20}"
+        f"{'System':<28} | {'Overall PPL':>11} | {'Ordinary PPL':>12} | "
+        f"{'Rare(OOV) PPL':>14} | {'Latency(ms)':>13} | {'Wins vs. Qwen3-4B':>19}"
     )
     print("-" * 116)
     for k_sys, lbl in [
-        ("1.7B_Static", "Qwen3-1.7B (Donmuş Statik)"),
-        ("4B_Static", "Qwen3-4B (Statik, 2x+ Büyük)"),
+        ("1.7B_Static", "Qwen3-1.7B (Frozen Static)"),
+        ("4B_Static", "Qwen3-4B (Static, 2x+ Larger)"),
         ("1.7B_Ephem_0BP", "Qwen3-1.7B + Ephemeral v3"),
     ]:
         r = ppl_results[k_sys]
         win_s = "-" if k_sys == "4B_Static" else (f"{ephem_beats_4b}/{n_arts_done}" if k_sys == "1.7B_Ephem_0BP" else f"0/{n_arts_done}")
         print(
-            f"{lbl:<28} | {r['ppl']:>10.3f} | {r['ord_ppl']:>12.3f} | "
-            f"{r['oov_ppl']:>14.3f} | {r['ms_per_art']:>13.1f} | {win_s:>20}"
+            f"{lbl:<28} | {r['ppl']:>11.3f} | {r['ord_ppl']:>12.3f} | "
+            f"{r['oov_ppl']:>14.3f} | {r['ms_per_art']:>13.1f} | {win_s:>19}"
         )
     print("-" * 116)
     print(
-        f"Toplam Değerlendirilen BPE Token: {ppl_results['1.7B_Static']['total_tokens']:,} "
-        f"(OOV Token Oranı: %{ppl_results['1.7B_Static']['oov_ratio']:.2f}) | "
-        f"Nedensellik Sızıntısı = {max_causal_diff:.8f} | Erime Kayması = {small_drift:.6f}"
+        f"Total Evaluated BPE Tokens: {ppl_results['1.7B_Static']['total_tokens']:,} "
+        f"(OOV Token Share: {ppl_results['1.7B_Static']['oov_ratio']:.2f}%) | "
+        f"Causality Leakage = {max_causal_diff:.8f} | Post-Reset Drift = {small_drift:.6f}"
     )
 
     print("\n" + "=" * 118)
-    print(" TABLO 2 — GERÇEK SORU-CEVAP & ÇOK-ADIMLI AKIL YÜRÜTME DOĞRULUĞU (Yüksek Daha İyi)")
+    print(" TABLE 2 — GROUNDED QUESTION ANSWERING & MULTI-HOP REASONING ACCURACY (Higher is Better)")
     print("=" * 118)
     print(
-        f"{'Sistem & Bağlam Modu':<34} | {'Kesin EM (%)':>12} | {'Token F1 (%)':>12} | "
-        f"{'Varlık EM (%)':>13} | {'Matematik (%)':>13} | {'Mantık (%)':>11}"
+        f"{'System & Context Mode':<36} | {'Exact EM (%)':>12} | {'Token F1 (%)':>12} | "
+        f"{'Entity EM (%)':>13} | {'Math EM (%)':>11} | {'Logic EM (%)':>12}"
     )
     print("-" * 118)
     for k_qa, lbl in [
-        ("1.7B_BoundedKV", "Qwen3-1.7B Statik (Sınırlı-KV)"),
-        ("4B_BoundedKV", "Qwen3-4B Statik (Sınırlı-KV)"),
-        ("1.7B_Ephem_BoundedKV", "Qwen3-1.7B + Ephem 0-BP (Sınırlı-KV)"),
-        ("1.7B_FullKV", "Qwen3-1.7B Statik (Tam-KV)"),
-        ("4B_FullKV", "Qwen3-4B Statik (Tam-KV)"),
-        ("1.7B_Ephem_FullKV", "Qwen3-1.7B + Ephem 0-BP (Tam-KV)"),
+        ("1.7B_BoundedKV", "Qwen3-1.7B Static (Bounded-KV)"),
+        ("4B_BoundedKV", "Qwen3-4B Static (Bounded-KV)"),
+        ("1.7B_Ephem_BoundedKV", "Qwen3-1.7B + Ephem 0-BP (Bounded-KV)"),
+        ("1.7B_FullKV", "Qwen3-1.7B Static (Full-KV)"),
+        ("4B_FullKV", "Qwen3-4B Static (Full-KV)"),
+        ("1.7B_Ephem_FullKV", "Qwen3-1.7B + Ephem 0-BP (Full-KV)"),
     ]:
         rq = qa_results[k_qa]
         print(
-            f"{lbl:<34} | {rq['em']:>11.1f}% | {rq['f1']:>11.1f}% | "
-            f"{rq['entity_em']:>12.1f}% | {rq['math_em']:>12.1f}% | {rq['logic_em']:>10.1f}%"
+            f"{lbl:<36} | {rq['em']:>11.1f}% | {rq['f1']:>11.1f}% | "
+            f"{rq['entity_em']:>12.1f}% | {rq['math_em']:>10.1f}% | {rq['logic_em']:>11.1f}%"
         )
     print("=" * 118)
 
-    # Canlı Soru-Cevap Örnek Karşılaştırmaları
-    print("\n--- CANLI SORU-CEVAP RÖNTGENİ (Statik Modellerin Kaçırdığı vs 1.7B+Ephemeral 0-BP'nin Yakaladığı Örnekler) ---")
+    # Live Question-Answering Contrastive Examples
+    print("\n--- LIVE QA X-RAY (Examples Missed by Static Models vs. Recovered by 1.7B+Ephemeral 0-BP) ---")
     s_17_b = qa_results["1.7B_BoundedKV"]["samples"]        # type: ignore[assignment]
     s_4_b = qa_results["4B_BoundedKV"]["samples"]           # type: ignore[assignment]
     s_ep_b = qa_results["1.7B_Ephem_BoundedKV"]["samples"]  # type: ignore[assignment]
@@ -1927,11 +1927,11 @@ def main() -> None:
     for idx in range(len(s_ep_b)):
         if (s_ep_b[idx]["em"] > s_4_b[idx]["em"]) or (s_ep_f[idx]["em"] > s_17_f[idx]["em"]):
             print(
-                f"\n  [{s_ep_b[idx]['doc_id']} | Tip: {s_ep_b[idx]['type']}]\n"
-                f"  Soru            : {s_ep_b[idx]['q']}\n"
-                f"  Gerçek Cevap    : {s_ep_b[idx]['gold']}\n"
-                f"  Sınırlı-KV -> 1.7B: {s_17_b[idx]['pred']!r} | 4B: {s_4_b[idx]['pred']!r} | 1.7B+Ephem: {s_ep_b[idx]['pred']!r}\n"
-                f"  Tam-KV     -> 1.7B: {s_17_f[idx]['pred']!r} | 4B: {s_4_f[idx]['pred']!r} | 1.7B+Ephem: {s_ep_f[idx]['pred']!r}"
+                f"\n  [{s_ep_b[idx]['doc_id']} | Type: {s_ep_b[idx]['type']}]\n"
+                f"  Question        : {s_ep_b[idx]['q']}\n"
+                f"  Gold Answer     : {s_ep_b[idx]['gold']}\n"
+                f"  Bounded-KV -> 1.7B: {s_17_b[idx]['pred']!r} | 4B: {s_4_b[idx]['pred']!r} | 1.7B+Ephem: {s_ep_b[idx]['pred']!r}\n"
+                f"  Full-KV    -> 1.7B: {s_17_f[idx]['pred']!r} | 4B: {s_4_f[idx]['pred']!r} | 1.7B+Ephem: {s_ep_f[idx]['pred']!r}"
             )
             shown += 1
             if shown >= 8:
@@ -1952,8 +1952,8 @@ def main() -> None:
             indent=2,
             ensure_ascii=False,
         )
-    print(f"\n[Grafik Kaydedildi] -> {out_plot}")
-    print(f"[JSON Özet Kaydedildi] -> {out_json}")
+    print(f"\n[Plot Saved] -> {out_plot}")
+    print(f"[JSON Summary Saved] -> {out_json}")
 
 
 if __name__ == "__main__":

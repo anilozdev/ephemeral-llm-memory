@@ -18,7 +18,9 @@ fn softmax4(log_w: &[f32; 4]) -> [f32; 4] {
     [e0 / s, e1 / s, e2 / s, e3 / s]
 }
 
-/// Son kuyruk mikro-bloğu için 4 uzmanın seyrek bileşen önbelleği (nedensel dilim sonu BMA güncellemesi için)
+/// Cached sparse expert states for the trailing micro-block of a chunk,
+/// enabling strictly causal end-of-chunk Sequential BMA weight updates
+/// after target token NLL evaluation completes.
 struct TailStepState {
     one_minus_lam: f32,
     scale_c: f32,
@@ -30,6 +32,13 @@ struct TailStepState {
     lcs_map: FxHashMap<u32, (f32, f32)>,
 }
 
+/// Zero-backpropagation Rust ephemeral memory core (`PyO3` + `FxHashMap` O(1) inverted index).
+///
+/// Combines:
+/// 1. O(B) CPU active-vocabulary tracking (eliminating GPU `torch.unique` host-device stalls),
+/// 2. Consensus-gated multi-layer semantic kNN probabilities,
+/// 3. Exact `1, 2, 3, 5`-token suffix Pitman-Yor discounting with Gini concentration scaling,
+/// 4. Online 4-expert causal Sequential Bayesian Model Averaging (BMA).
 #[pyclass]
 pub struct RustEphemeralCore {
     vocab_size: usize,
@@ -40,15 +49,15 @@ pub struct RustEphemeralCore {
     decay_rate: f32,
     bma_eta: f32,
 
-    // Aktif doküman sözlüğü izleyici (GPU `torch.unique` senkronizasyonunu ortadan kaldırır)
+    // Active document vocabulary tracker (eliminates GPU `torch.unique` synchronization)
     tok_to_act: Vec<i32>,
     active_ids: Vec<i64>,
 
-    // O(1) Ters İndeksli Epizodik Token Hafızası
+    // O(1) inverted-index episodic token memory
     past_tokens: Vec<u32>,
     pos_index: FxHashMap<u32, Vec<u32>>,
 
-    // 4-Uzmanlı Çevrimiçi Nedensel Bayesçi Model Ortalaması (Sequential BMA)
+    // Online 4-expert causal Sequential Bayesian Model Averaging (Sequential BMA)
     expert_log_w: [f32; 4],
     tail_states: Vec<TailStepState>,
 }
@@ -91,7 +100,7 @@ impl RustEphemeralCore {
         core
     }
 
-    /// Yeni makale/oturum başında tüm geçici hafızayı O(M_act) sürede sıfırlar.
+    /// Resets all document-local ephemeral memory state in O(M_act) time at session/article boundaries.
     pub fn reset(&mut self) {
         for &tid in &self.active_ids {
             let idx = tid as usize;
@@ -115,18 +124,22 @@ impl RustEphemeralCore {
         self.active_ids.len()
     }
 
+    pub fn past_len(&self) -> usize {
+        self.past_tokens.len()
+    }
+
     pub fn get_active_ids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
         self.active_ids.clone().into_pyarray(py)
     }
 
-    /// GPU'da `torch.unique` çağırmadan yeni hedef token'ları O(B) zamanda aktif sözlüğe kaydeder
-    /// ve her hedef token için yerel sütun indeksini (`0 .. M_act-1`) döndürür.
+    /// Registers unseen target tokens into the active document subspace in O(B) CPU time
+    /// without invoking `torch.unique` on the GPU, returning `(active_ids, local_col_indices)`.
     pub fn register_and_map_tokens<'py>(
         &mut self,
         py: Python<'py>,
         y_blk: PyReadonlyArray1<'py, i64>,
     ) -> (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>) {
-        let y_slice = y_blk.as_slice().expect("y_blk contiguous olmali");
+        let y_slice = y_blk.as_slice().expect("y_blk must be contiguous");
         let mut local_y = Vec::with_capacity(y_slice.len());
 
         for &tok_i64 in y_slice {
@@ -150,9 +163,11 @@ impl RustEphemeralCore {
         )
     }
 
-    /// YALNIZCA girdi token'ları `x_curr` ve nedensel (`s < g`) benzerlik özetlerini kullanarak
-    /// O(1) hash tabanlı 1,2,3,5-token sonek Pitman-Yor + Anlamsal kNN + Nedensel BMA füzyonunu yürütür.
-    /// Hiçbir `[T, 151936]` yoğun matris oluşturmaz; kesin seyrek ayrışım döndürür:
+    /// Executes strictly causal (`s < g`) O(1) hash-indexed `1, 2, 3, 5`-token suffix
+    /// Pitman-Yor + Semantic kNN + Sequential BMA fusion using ONLY input tokens `x_curr`
+    /// and causal similarity summaries.
+    ///
+    /// Allocates zero `[T, V]` dense matrices and returns the exact sparse decomposition:
     ///   `p_out[t, v] = beta_base[t] * p_base[t, v] + sum_{(r=t, tok=v)} sparse_prob`
     #[allow(clippy::too_many_arguments)]
     pub fn fuse_chunk<'py>(
@@ -170,9 +185,9 @@ impl RustEphemeralCore {
         Bound<'py, PyArray1<i64>>,
         Bound<'py, PyArray1<f32>>,
     ) {
-        let x_sl = x_curr.as_slice().expect("x_curr contiguous");
-        let h_sl = h_base_bits.as_slice().expect("h_base_bits contiguous");
-        let p_next_sl = p_base_next_x.as_slice().expect("p_base_next_x contiguous");
+        let x_sl = x_curr.as_slice().expect("x_curr must be contiguous");
+        let h_sl = h_base_bits.as_slice().expect("h_base_bits must be contiguous");
+        let p_next_sl = p_base_next_x.as_slice().expect("p_base_next_x must be contiguous");
         let sim_arr = top_sim.as_array();
         let pos_arr = top_cand_pos.as_array();
 
@@ -182,7 +197,7 @@ impl RustEphemeralCore {
 
         let x_u32: Vec<u32> = x_sl.iter().map(|&v| v as u32).collect();
 
-        // Yardımcı kapanış: [0 .. n_past + t_len) aralığındaki herhangi bir u pozisyonunun token'ı
+        // Helper closure: retrieves token at global stream index u in [0 .. n_past + t_len)
         let get_tok = |u: usize, past: &[u32], cur: &[u32]| -> u32 {
             if u < past.len() {
                 past[u]
@@ -196,7 +211,7 @@ impl RustEphemeralCore {
         let mut sp_toks: Vec<i64> = Vec::with_capacity(t_len * 24);
         let mut sp_probs: Vec<f32> = Vec::with_capacity(t_len * 24);
 
-        // Dilim içi [0 .. t) görülmüş token pozisyonları için anlık yerel indeks
+        // Causal intra-chunk inverted index for token positions seen within [0 .. t)
         let mut intra_index: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         self.tail_states.clear();
 
@@ -218,7 +233,7 @@ impl RustEphemeralCore {
             let g = n_past + t;
             let tok_q = x_u32[t];
 
-            // --- 1. Uzman 1: Doğal R^2048 Anlamsal kNN ---
+            // --- 1. Expert 1: Multi-layer Consensus Semantic kNN ---
             let mut sem_map: FxHashMap<u32, f32> = FxHashMap::default();
             let mut max_sim = -1e9_f32;
             if g > 0 && k_sem > 0 {
@@ -267,7 +282,7 @@ impl RustEphemeralCore {
             };
             let one_minus_lam = 1.0 - lam_sem;
 
-            // --- 2. Uzman 2 & 3: O(1) Ters İndeks ile Kesin 1,2,3,5-Token LCS Pitman-Yor ---
+            // --- 2. Experts 2 & 3: O(1) Inverted-Index Exact 1,2,3,5-Token LCS Pitman-Yor ---
             let mut lcs_map: FxHashMap<u32, (f32, f32)> = FxHashMap::default();
             let mut n_tot_c = 0.0_f32;
             let mut n_tot_a = 0.0_f32;
@@ -363,16 +378,16 @@ impl RustEphemeralCore {
                 (1.0_f32, 1.0_f32)
             };
 
-            // --- 3. Mevcut Nedensel BMA Ağırlıklarıyla Seyrek Olasılık Birleşimi ---
+            // --- 3. Sparse Probability Combination under Causal BMA Weights ---
             let pi = softmax4(&self.expert_log_w);
             let sem_mult = pi[1] + pi[2] * scale_c + pi[3] * scale_a;
             beta_out[t] = pi[0] + one_minus_lam * sem_mult;
 
-            // Seyrek ek kütle haritası (yalnızca sem_map ∪ lcs_map üzerindeki <= 72 token!)
+            // Sparse additive probability mass (non-zero on <= 72 tokens in sem_map U lcs_map)
             let mut combined_sparse: FxHashMap<u32, f32> = FxHashMap::default();
             if lam_sem > 0.0 {
                 let factor = lam_sem * sem_mult;
-                for (&vt, & sp_w) in &sem_map {
+                for (&vt, &sp_w) in &sem_map {
                     *combined_sparse.entry(vt).or_insert(0.0) += factor * sp_w;
                 }
             }
@@ -392,7 +407,7 @@ impl RustEphemeralCore {
                 }
             }
 
-            // --- 4. Nedensel Mikro-Blok BMA Güncellemesi (yalnızca `t + 1 < t_len` ise hedef biliniyor!) ---
+            // --- 4. Causal Micro-Block BMA Update (only when `t + 1 < t_len` is already observed) ---
             let full_last_block_start = ((t_len.saturating_sub(1)) / m_step) * m_step;
             if use_bma && t_len > 1 {
                 if t < full_last_block_start {
@@ -439,7 +454,7 @@ impl RustEphemeralCore {
                 }
             }
 
-            // Şimdi `g` konumunu bir sonraki `t + 1` adımı için dilim-içi indekse ekle (`s < g_next`)
+            // Record global position `g` in intra_index for subsequent steps `t' > t` (`s < g'`)
             intra_index.entry(tok_q).or_default().push(g as u32);
         }
 
@@ -451,9 +466,9 @@ impl RustEphemeralCore {
         )
     }
 
-    /// Dilim ölçümü tamamlandıktan sonra çağrılır:
-    /// 1) Son kuyruk bloğunun BMA ağırlıklarını gerçek `y_tail` ve `p_base_y_tail` ile günceller.
-    /// 2) `x_curr` token'larını O(T) sürede ters indeksli `pos_index` ve `past_tokens`'a işler.
+    /// Commits a chunk into persistent session memory AFTER target evaluation completes:
+    /// 1) Updates Sequential BMA weights on the trailing micro-block using observed `y_tail`.
+    /// 2) Appends `x_curr` tokens into `past_tokens` and the O(1) `pos_index` inverted map.
     pub fn commit_chunk<'py>(
         &mut self,
         x_curr: PyReadonlyArray1<'py, i64>,
@@ -461,8 +476,8 @@ impl RustEphemeralCore {
         p_base_y_tail: Option<PyReadonlyArray1<'py, f32>>,
     ) {
         if let (Some(yt_arr), Some(pb_arr)) = (y_tail, p_base_y_tail) {
-            let yt_sl = yt_arr.as_slice().expect("y_tail contiguous");
-            let pb_sl = pb_arr.as_slice().expect("p_base_y_tail contiguous");
+            let yt_sl = yt_arr.as_slice().expect("y_tail must be contiguous");
+            let pb_sl = pb_arr.as_slice().expect("p_base_y_tail must be contiguous");
             let n_tail = self.tail_states.len().min(yt_sl.len()).min(pb_sl.len());
             if n_tail > 0 && self.bma_eta > 0.0 {
                 let mut ll = [0.0_f32; 4];
@@ -496,7 +511,7 @@ impl RustEphemeralCore {
         }
         self.tail_states.clear();
 
-        let x_sl = x_curr.as_slice().expect("x_curr contiguous");
+        let x_sl = x_curr.as_slice().expect("x_curr must be contiguous");
         let base_pos = self.past_tokens.len();
         self.past_tokens.reserve(x_sl.len());
         for (offset, &tok_i64) in x_sl.iter().enumerate() {
@@ -505,6 +520,108 @@ impl RustEphemeralCore {
             self.past_tokens.push(tok_u32);
             self.pos_index.entry(tok_u32).or_default().push(g_pos);
         }
+    }
+
+    /// O(hits) suffix continuation lookup for autoregressive decoding safety gating.
+    /// Given the trailing 2 or 3 generated token IDs and current base entropy `h_bits`,
+    /// returns `(scale_base, gini_impurity, cont_token_ids, cont_sparse_probs)`.
+    #[pyo3(signature = (gen_tail, h_bits, alpha_scale=1.2, beta_div=1.5))]
+    pub fn query_decode_suffix<'py>(
+        &self,
+        py: Python<'py>,
+        gen_tail: PyReadonlyArray1<'py, i64>,
+        h_bits: f32,
+        alpha_scale: f32,
+        beta_div: f32,
+    ) -> (
+        f32,
+        f32,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<f32>>,
+    ) {
+        let tail_sl = gen_tail.as_slice().expect("gen_tail must be contiguous");
+        let n_doc = self.past_tokens.len();
+        if n_doc < 4 || tail_sl.len() < 2 {
+            return (
+                1.0_f32,
+                1.0_f32,
+                Vec::<i64>::new().into_pyarray(py),
+                Vec::<f32>::new().into_pyarray(py),
+            );
+        }
+
+        let t_last1 = tail_sl[tail_sl.len() - 1] as u32;
+        let t_last2 = tail_sl[tail_sl.len() - 2] as u32;
+        let has_3 = tail_sl.len() >= 3;
+        let t_last3 = if has_3 {
+            tail_sl[tail_sl.len() - 3] as u32
+        } else {
+            0
+        };
+
+        let mut hits2: Vec<usize> = Vec::new();
+        let mut hits3: Vec<usize> = Vec::new();
+
+        if let Some(positions) = self.pos_index.get(&t_last1) {
+            for &pos_u32 in positions {
+                let s = pos_u32 as usize;
+                if s >= 1 && s + 1 < n_doc && self.past_tokens[s - 1] == t_last2 {
+                    hits2.push(s);
+                    if has_3 && s >= 2 && self.past_tokens[s - 2] == t_last3 {
+                        hits3.push(s);
+                    }
+                }
+            }
+        }
+
+        // Require either an exact 3-token suffix match (locks multi-subword identifiers)
+        // or >= 2 consistent 2-token occurrences (avoids single-sample N=1 Gini=0 illusions).
+        if hits3.is_empty() && hits2.len() < 2 {
+            return (
+                1.0_f32,
+                1.0_f32,
+                Vec::<i64>::new().into_pyarray(py),
+                Vec::<f32>::new().into_pyarray(py),
+            );
+        }
+
+        let (chosen_hits, w_each) = if !hits3.is_empty() {
+            (&hits3, 4.2_f32)
+        } else {
+            (&hits2, 1.5_f32)
+        };
+
+        let mut cont_map: FxHashMap<u32, f32> = FxHashMap::default();
+        let mut n_tot = 0.0_f32;
+        for &s in chosen_hits {
+            let v_next = self.past_tokens[s + 1];
+            *cont_map.entry(v_next).or_insert(0.0) += w_each;
+            n_tot += w_each;
+        }
+
+        let mut sum_sq = 0.0_f32;
+        for &w_v in cont_map.values() {
+            sum_sq += w_v * w_v;
+        }
+        let gini = (1.0 - sum_sq / (n_tot * n_tot).max(1e-12)).clamp(0.0, 1.0);
+        let alpha0 = alpha_scale * (0.38 + 1.85 * (-0.45 * h_bits).exp());
+        let alpha_esc = alpha0 + beta_div * n_tot * gini;
+        let denom = (alpha_esc + n_tot).max(1e-8);
+        let scale_base = alpha_esc / denom;
+
+        let mut out_toks = Vec::with_capacity(cont_map.len());
+        let mut out_probs = Vec::with_capacity(cont_map.len());
+        for (vt, w_v) in cont_map {
+            out_toks.push(vt as i64);
+            out_probs.push(w_v / denom);
+        }
+
+        (
+            scale_base,
+            gini,
+            out_toks.into_pyarray(py),
+            out_probs.into_pyarray(py),
+        )
     }
 }
 

@@ -12,7 +12,10 @@ data_cache/
 ephemeral_rust/target/
 ephemeral_rust/dist/
 
-# Python cache & virtual environments
+# Python cache, packaging & virtual environments
+*.egg-info/
+build/
+dist/
 __pycache__/
 **/__pycache__/
 *.py[cod]

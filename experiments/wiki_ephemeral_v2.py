@@ -2,32 +2,32 @@
 """
 wiki_ephemeral_v2.py
 ====================
-"Küçük Donmuş Çekirdek" (854K) Geçici Adaptasyon Mimarisi — Nesil 2 (v2):
-Tamamen Backprop'suz (0-Backprop) Hiyerarşik Pitman-Yor Sonek İndüksiyonu +
-Çok-Katmanlı Uzlaşısal kNN + Mikro-Akışlı Seyrek k-WTA Delta Devresi.
+"Small Frozen Core" (854K) Ephemeral Adaptation Architecture — Generation 2 (v2):
+100% Backprop-Free (0-Backprop) Hierarchical Pitman-Yor Suffix Induction +
+Multi-Layer Consensus kNN + Micro-Streaming Sparse k-WTA Delta Circuit.
 
-Temel Mimari Yenilikler (v1 -> v2):
-1. Çok-Katmanlı Mikro-Akışlı 0-Backprop k-WTA Delta v2 (`micro_len = 64` + Konu Öncülü):
-   - Donmuş orta katman (`h_mid`) + son katman (`h_final`) + yerel bağlam özetinden
-     üretilen seyrek k-WTA kodu üzerinde 64-byte'lık nedensel mikro-adımlarla anlık logit
-     güncellemesi ve makale konu sapması (`b_topic`).
-2. Dilim-İçi + Dilimler-Arası Uzlaşısal Anlamsal kNN (`s < t` Consensus Semantic kNN):
-   - Hem geçmiş dilimleri hem aynı dilimin görülmüş önekini (`s < t`) sorgular.
-   - Komşu uzlaşısı (Gini konsantrasyonu) ve taban entropisi ile kapılanarak sıradan dilde
-     gürültü sızıntısını önler.
-3. 3-Mertebeli Hiyerarşik Pitman-Yor / Kneser-Ney Sonek Hafızası (0-Backprop, 0 Parametre):
-   - Makale byte akışı üzerinde kesintisiz (dilim sınırlarını aşan) 3 hiyerarşik sonek mertebesi:
-     * Mertebe 1: 5-byte büyük/küçük harf duyarsız (başlıktaki `Temno` -> metindeki `temno`!)
-     * Mertebe 2: 8-byte tam kayıpsız 64-bit sonek (`temnospo` -> `n`)
-     * Mertebe 3: 14-byte tam cümlecik/özel-isim soneki (`Commonwealth W` -> `a`)
-   - Kesin gözlem sayısı (N) ve farklı devam sayısı (U) üzerinden Kneser-Ney / Pitman-Yor
-     kaçış olasılığı: hiç görülmemiş dizilerde %100 nöral çekirdekte kalır (`escape = 1.0`),
-     dallanan ifadelerde (`" of the "`, U yüksek) aşırı-güveni otomatik frenler, deterministik
-     yeni gerçeklerde (`U = 1, N >> 1`) kaybı ~0.10 BPC altına indirir!
-4. İki Rejimli Adil Kıyaslama + Mekanik Gelecek-Bozma Nedensellik Kanıtı:
-   - Rejim A (Sabit 256B Dilim): v1 ile birebir aynı `small_frozen` (2.0889) ve `static_large` (1.8022).
-   - Rejim B (Kesintisiz Kayan Bağlam, stride=128): Hem 4.86M `static_large` hem 854K `small_core`
-     kesintisiz bağlam aldığında adil başa baş yarış.
+Key Architectural Innovations (v1 -> v2):
+1. Multi-Layer Micro-Streaming 0-Backprop k-WTA Delta v2 (`micro_len = 64` + Topic Prior):
+   - Online causal logit updates in 64-byte micro-steps plus article topic bias (`b_topic`)
+     over sparse k-WTA codes derived from frozen middle-layer (`h_mid`) + final-layer
+     (`h_final`) + local context summary representations.
+2. Intra-Chunk + Inter-Chunk Consensus Semantic kNN (`s < t` Consensus Semantic kNN):
+   - Queries both previous chunks and the already-observed prefix (`s < t`) of the current chunk.
+   - Gated by neighbor consensus (concentration) and similarity to prevent noise leakage
+     on ordinary language.
+3. Multi-Order Hierarchical Pitman-Yor / Kneser-Ney Suffix Memory (0-Backprop, 0 Parameters):
+   - Continuous suffix hierarchy across the article byte stream (spanning chunk boundaries):
+     * Order 1: 5-byte case-folded suffix (matches capitalized `Temno` in headers to `temno` in body!)
+     * Order 2: 8-byte lossless 64-bit suffix (`temnospo` -> `n`)
+     * Order 3: 14-byte phrase/proper-noun suffix (`Commonwealth W` -> `a`)
+   - Pitman-Yor / Kneser-Ney escape probability over exact observation counts (N) and
+     continuation diversity (U / Gini): falls back 100% to the neural core on unseen strings
+     (`escape = 1.0`), automatically dampens overconfidence on branching phrases (`" of the "`,
+     high diversity), and drives loss below ~0.10 BPC on deterministic novel facts (`U = 1, N >> 1`)!
+4. Two-Regime Fair Evaluation + Mechanical Future-Corruption Causality Proof:
+   - Regime A (Fixed 256B Chunks): Identical core inputs to v1 for `small_frozen` (2.0889) and `static_large` (1.8022).
+   - Regime B (Continuous Sliding Context, stride=128): Fair head-to-head comparison when both
+     4.86M `static_large` and 854K `small_core` receive continuous overlapping context.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ from wiki_ephemeral_bench import (
 
 
 # ---------------------------------------------------------------------------
-# 1. Çok-Katmanlı Donmuş Çekirdek Çıkarımı & Kayan Pencere İleri Geçişi
+# 1. Multi-Layer Frozen Core Extraction & Sliding-Window Forward Pass
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -83,7 +83,7 @@ def forward_multilayer_frozen(
     amp_dtype: torch.dtype,
     use_amp: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Donmuş modelden (logits, h_mid, h_final) üretir; ağırlıklara dokunmaz."""
+    """Extracts (logits, h_mid, h_final) from the frozen model without modifying weights."""
     B, T = idx.shape
     mid_idx = max(0, len(model.blocks) // 2 - 1)
     with torch.amp.autocast(device_type=idx.device.type, dtype=amp_dtype, enabled=use_amp):
@@ -111,8 +111,8 @@ def forward_sliding_article_frozen(
     use_amp: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Kesintisiz kayan pencereli (window=256, stride=128) nedensel ileri geçiş.
-    Hem `static_large_ctx` hem `v2_full_0bp_ctx` için birebir aynı adil bağlamı sağlar.
+    Continuous sliding-window (window=256, stride=128) causal forward pass.
+    Provides identical fair context to both `static_large_ctx` and `v2_full_0bp_ctx`.
     """
     x_seq = raw_bytes_gpu[:n_eval_tokens]
     device = raw_bytes_gpu.device
@@ -153,11 +153,11 @@ def forward_sliding_article_frozen(
 
 
 # ---------------------------------------------------------------------------
-# 2. Konumsuz Byte-EMA Özellik Üretici & Mikro-Akışlı k-WTA Delta v2
+# 2. Shift-Invariant Byte-EMA Feature Extractor & Micro-Streaming k-WTA Delta v2
 # ---------------------------------------------------------------------------
 
 class ShiftInvariantContextEMA:
-    """k-WTA devresini konum-bağımsız yerel sonek bilgisiyle besleyen nedensel EMA."""
+    """Causal EMA feeding shift-invariant local suffix features into the k-WTA circuit."""
 
     def __init__(
         self,
@@ -205,8 +205,8 @@ class ShiftInvariantContextEMA:
 
 class MultiScaleKWTADeltaV2:
     """
-    Çok-Katmanlı (`h_mid`, `h_final`, `ema_ctx`) ve Dilim-İçi 64-Byte Nedensel Mikro-Akışlı
-    0-Backprop Seyrek k-WTA Delta Devresi.
+    Multi-Layer (`h_mid`, `h_final`, `ema_ctx`) 0-Backprop Sparse k-WTA Delta Circuit
+    with Intra-Chunk 64-Byte Causal Micro-Streaming.
     """
 
     def __init__(
@@ -273,9 +273,9 @@ class MultiScaleKWTADeltaV2:
         ema_ctx: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Döndürür:
-          k_sem: [T, 2 * d_model] (anlamsal kNN anahtarı: çok-katmanlı normalize)
-          s_t:   [T, kwta_dim]    (seyrek k-WTA kodu)
+        Returns:
+          k_sem: [T, 2 * d_model] (semantic kNN key: normalized multi-layer representation)
+          s_t:   [T, kwta_dim]    (sparse k-WTA code)
         """
         nm = F.normalize(h_mid - self.mu_mid, p=2, dim=-1, eps=1e-6)
         nf = F.normalize(h_final - self.mu_final, p=2, dim=-1, eps=1e-6)
@@ -374,38 +374,38 @@ class MultiScaleKWTADeltaV2:
 
 
 # ---------------------------------------------------------------------------
-# 3. Hiyerarşik Pitman-Yor Sonek Hafızası + Uzlaşısal Anlamsal kNN (0-Backprop)
+# 3. Hierarchical Pitman-Yor Suffix Memory + Consensus Semantic kNN (0-Backprop)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class V2HyperParams:
     lr_sp: float = 1.30
     decay: float = 0.985
-    # Anlamsal kNN parametreleri
+    # Semantic kNN parameters
     sem_gate_center: float = 0.90
     sem_max_lam: float = 0.32
     sem_temp: float = 32.0
-    # Hiyerarşik Pitman-Yor Sonek parametreleri (5B harf-duyarsız -> 8B -> 14B -> 24B tam)
+    # Hierarchical Pitman-Yor Suffix parameters (5B case-folded -> 8B -> 14B -> 24B exact)
     py_discount: float = 0.62
     py_alpha_5: float = 7.0
     py_alpha_8: float = 2.2
     py_alpha_14: float = 0.85
     py_alpha_24: float = 0.35
-    recency_half_life: float = 14000.0  # byte cinsinden yarı-ömür
-    bma_eta: float = 0.30               # Çevrimiçi Bayesçi uzman yönlendirici öğrenme hızı
+    recency_half_life: float = 14000.0  # recency half-life in bytes
+    bma_eta: float = 0.30               # Online Bayesian expert router learning rate
 
 
 class HierarchicalPitmanYorHybridBank:
     """
-    100% Backprop'suz Hibrit Dış Hafıza + Çevrimiçi Bayesçi Uzman Yönlendirici (Sequential BMA):
-      A) Çok-Katmanlı Anlamsal kNN (`k_sem`, dilim-içi `s < t` nedensel + komşu uzlaşı kapısı)
-      B) 4-Mertebeli Hiyerarşik Pitman-Yor Sonek İndüksiyonu (Entropi-Modüleli Öncül alpha(t)):
-         - Order-5 Case-Folded (40-bit int64, başlıktaki büyük harfli kelimeyi metinde yakalar)
-         - Order-8 Exact       (62-bit int64, tam 8-byte eşleşme)
-         - Order-14 Exact Hash (62-bit polinom hash, uzun tamlama/özel isim eşleşmesi)
-         - Order-24 Exact Hash (62-bit polinom hash, tam alıntı/unvan/taksonomi kopyalayıcı)
-      C) 4-Uzmanlı Çevrimiçi Nedensel Bayesçi Model Ortalaması (64-byte mikro-bloklarla makalenin
-         anlatı mı yoksa yoğun terim/tablo mu olduğuna göre ağırlıkları otomatik ayarlar).
+    100% Backprop-Free Hybrid External Memory + Online Bayesian Expert Router (Sequential BMA):
+      A) Multi-Layer Semantic kNN (`k_sem`, intra-chunk `s < t` causal + neighbor consensus gate)
+      B) 4-Order Hierarchical Pitman-Yor Suffix Induction (Entropy-Modulated Prior alpha(t)):
+         - Order-5 Case-Folded (40-bit int64, matches capitalized header terms to lowercase body occurrences)
+         - Order-8 Exact       (62-bit int64, exact 8-byte match)
+         - Order-14 Exact Hash (62-bit polynomial hash, long phrase/proper-noun match)
+         - Order-24 Exact Hash (62-bit polynomial hash, exact quote/title/taxonomy copier)
+      C) 4-Expert Online Causal Bayesian Model Averaging (adapts expert weights in 64-byte micro-blocks
+         according to whether the article is narrative prose or dense terminology/tabular text).
     """
 
     def __init__(self, device: torch.device, topk_sem: int = 16, micro_len: int = 64):
@@ -440,14 +440,14 @@ class HierarchicalPitmanYorHybridBank:
         self.k_sem_chunks: List[torch.Tensor] = []
         self.v_chunks: List[torch.Tensor] = []
         self._ks_cat: Optional[torch.Tensor] = None
-        # Artımlı (incremental) paketlenmiş sonek anahtarı önbellekleri (O(T) dilim maliyeti)
+        # Incremental packed suffix-key caches (O(T) cost per chunk)
         self._w7_c_past: Optional[torch.Tensor] = None
         self._w7_lo_c_past: Optional[torch.Tensor] = None
         self._k3_c_past: Optional[torch.Tensor] = None
         self._k4lo_c_past: Optional[torch.Tensor] = None
         self._k14_past: Optional[torch.Tensor] = None
         self._k24_past: Optional[torch.Tensor] = None
-        # 4 Uzman: [0: Saf Nöral/k-WTA, 1: Anlamsal kNN, 2: Dengeli LCS-PY, 3: Keskin LCS-PY]
+        # 4 Experts: [0: Pure Neural/k-WTA, 1: Semantic kNN, 2: Balanced LCS-PY, 3: Sharp LCS-PY]
         self.expert_log_w = torch.log(torch.tensor([0.12, 0.18, 0.40, 0.30], device=self.device, dtype=torch.float32))
         self._last_tail_experts: Optional[torch.Tensor] = None
         self._pending_curr_keys: Optional[Tuple[torch.Tensor, ...]] = None
@@ -460,8 +460,8 @@ class HierarchicalPitmanYorHybridBank:
         self, x_curr: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Yalnızca son 23 geçmiş byte + mevcut x_curr (`<= 279` byte!) üzerinde paketlenmiş
-        anahtarları O(T) sürede hesaplar; tüm makaleyi baştan taramaz!
+        Computes packed suffix keys in O(T) time over only the last 23 past bytes +
+        current x_curr (`<= 279` bytes!), avoiding rescanning the entire article!
         """
         T = x_curr.shape[0]
         if self.past_bytes is not None and self.past_bytes.shape[0] > 0:
@@ -478,7 +478,7 @@ class HierarchicalPitmanYorHybridBank:
         b_low = self.lower_lut[b_ex]
         mask62 = (1 << 62) - 1
 
-        # Makale başlangıcı (g_global < 6) için sol dolgu (255 != 254)
+        # Left sentinel padding (255 != 254) for article start positions (g_global < 6)
         need_pad = max(0, 6 - (n_past_total - ctx_len))
         if need_pad > 0:
             pad_q = torch.full((need_pad,), 255, device=self.device, dtype=torch.int64)
@@ -488,7 +488,7 @@ class HierarchicalPitmanYorHybridBank:
             seq_q_lo = torch.cat([pad_q, b_low], dim=0)
             seq_c_lo = torch.cat([pad_c, b_low], dim=0)
         else:
-            # Zaten >= 6 gerçek geçmiş byte mevcut; 6 byte öncesinden al
+            # At least 6 real preceding bytes exist; slice from 6 bytes earlier
             extra6 = self.past_bytes[n_past_total - ctx_len - 6 : n_past_total - ctx_len].long()
             extra6_lo = self.lower_lut[extra6]
             seq_q_ex = torch.cat([extra6, b_ex], dim=0)
@@ -496,7 +496,7 @@ class HierarchicalPitmanYorHybridBank:
             seq_q_lo = torch.cat([extra6_lo, b_low], dim=0)
             seq_c_lo = seq_q_lo
 
-        # Son T pozisyona karşılık gelen 7-byte pencereler
+        # 7-byte sliding windows corresponding to the final T positions
         win_q_ex = seq_q_ex.unfold(0, 7, 1)[-T:]
         win_c_ex = seq_c_ex.unfold(0, 7, 1)[-T:]
         w7_q = (win_q_ex << self.shifts_rev7.unsqueeze(0)).sum(dim=-1)
@@ -507,7 +507,7 @@ class HierarchicalPitmanYorHybridBank:
         w7_lo_q = (win_q_lo << self.shifts_rev7.unsqueeze(0)).sum(dim=-1)
         w7_lo_c = (win_c_lo << self.shifts_rev7.unsqueeze(0)).sum(dim=-1)
 
-        # Hızlı int32 ön-filtre anahtarları: son 3 tam byte (24 bit) ve son 4 harf-duyarsız byte (32 bit)
+        # Fast int32 pre-filter keys: trailing 3 exact bytes (24-bit) and trailing 4 case-folded bytes (32-bit)
         k3_q = (w7_q >> 32).to(torch.int32)
         k3_c = (w7_c >> 32).to(torch.int32)
         k4lo_q = (w7_lo_q >> 24).to(torch.int32)
@@ -574,7 +574,7 @@ class HierarchicalPitmanYorHybridBank:
         p_base = F.softmax(base_logits.float(), dim=-1)
         T = x_curr.shape[0]
 
-        # Yalnızca mevcut T byte için paketlenmiş sonek anahtarlarını O(T) sürede üret
+        # Generate packed suffix keys for only the current T bytes in O(T) time
         w7_q_cur, w7_c_cur, w7lo_q_cur, w7lo_c_cur, k3_q_cur, k3_c_cur, k4lo_q_cur, k4lo_c_cur, k14_cur, k24_cur = (
             self._compute_chunk_keys_with_prefix(x_curr)
         )
@@ -599,7 +599,7 @@ class HierarchicalPitmanYorHybridBank:
         s_c = torch.arange(0, n_cand, device=self.device).unsqueeze(0)
         causal_ok = s_c < g_q
 
-        # --- Uzman 1: Çok-Katmanlı Uzlaşısal Anlamsal kNN ---
+        # --- Expert 1: Multi-Layer Consensus Semantic kNN ---
         if len(self.k_sem_chunks) > 0:
             if self._ks_cat is None:
                 self._ks_cat = torch.cat(self.k_sem_chunks, dim=0)
@@ -629,7 +629,7 @@ class HierarchicalPitmanYorHybridBank:
         )
         p_sem = (1.0 - lam_sem) * p_base + lam_sem * p_sem_knn
 
-        # --- Uzman 2 & 3: Seyrek (Sparse-Hit) Bitwise-XOR 3..24-Byte LCS-PY ---
+        # --- Experts 2 & 3: Sparse-Hit Bitwise-XOR 3..24-Byte LCS-PY ---
         if n_past > 0:
             assert self._k3_c_past is not None and self._k4lo_c_past is not None
             assert self._w7_c_past is not None and self._w7_lo_c_past is not None
@@ -648,7 +648,7 @@ class HierarchicalPitmanYorHybridBank:
             c14 = k14_cur[:-1]
             c24 = k24_cur[:-1]
 
-        # Hafif int32 ön-elemesi: yalnızca en az 3 tam byte VEYA 4 küçük-harf byte eşleşen (row, col) çiftleri!
+        # Lightweight int32 pre-screen: retain only (row, col) pairs matching >=3 exact bytes OR >=4 case-folded bytes!
         hit_mask = (
             (k3_q_cur.unsqueeze(1) == k3_cand.unsqueeze(0))
             | (k4lo_q_cur.unsqueeze(1) == k4lo_cand.unsqueeze(0))
@@ -708,7 +708,7 @@ class HierarchicalPitmanYorHybridBank:
         p_cons = self._pitman_yor_from_counts(p_sem, counts_cons, alpha_scale=hp.py_alpha_8, beta_div=1.9)
         p_aggr = self._pitman_yor_from_counts(p_sem, counts_aggr, alpha_scale=hp.py_alpha_14 * 1.4, beta_div=1.4)
 
-        # --- Çevrimiçi Nedensel Bayesçi Uzman Yönlendirici (Sequential BMA, micro_len=64) ---
+        # --- Online Causal Bayesian Expert Router (Sequential BMA, micro_len=64) ---
         experts = torch.stack([p_base, p_sem, p_cons, p_aggr], dim=0)  # [4, T, 256]
         p_out = torch.empty_like(p_base)
         m = self.micro_len
@@ -768,7 +768,7 @@ class HierarchicalPitmanYorHybridBank:
 
 
 # ---------------------------------------------------------------------------
-# 4. Mekanik Sıfır-Sızıntı Nedensellik Kanıtı (`verify_strict_byte_causality`)
+# 4. Mechanical Zero-Leakage Causality Proof (`verify_strict_byte_causality`)
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -784,12 +784,12 @@ def verify_strict_byte_causality(
     use_amp: bool,
 ) -> float:
     """
-    Hem tekrarlı özel isimler içeren gerçekçi dizilerde hem sınır noktalarında (`t*`),
-    `t*`'dan sonraki tüm gelecek byte'ları rastgele bozup `0 .. t*` tahminlerinin
-    değişmediğini (`max_diff < 1e-5`) mekanik olarak kanıtlar!
+    Mechanically proves across realistic sequences with repeated proper nouns and boundary
+    positions (`t*`) that randomly corrupting all future bytes strictly after `t*` leaves
+    predictions over `0 .. t*` invariant (`max_diff < 1e-5`)!
     """
     rng = np.random.default_rng(20261130)
-    # Kasıtlı olarak dilim içi ve dilimler arası tekrar eden sonekler ekle ki sonek eşleşmeleri tetiklensin!
+    # Deliberately repeat suffixes both within and across chunks to trigger multi-order suffix hits!
     phrase = b" = Temnospondyli = Temnospondyli and temnospondyls in Commonwealth War Graves "
     tiled = (phrase * ((3 * chunk_len // len(phrase)) + 2))[: 3 * chunk_len + 1]
     seq_a = np.frombuffer(tiled, dtype=np.uint8).copy()
@@ -851,12 +851,12 @@ def verify_strict_byte_causality(
             if diff > max_causal_diff:
                 max_causal_diff = diff
 
-    assert max_causal_diff < 1e-5, f"GELECEK SIZINTISI TESPİT EDİLDİ! max_diff={max_causal_diff}"
+    assert max_causal_diff < 1e-5, f"FUTURE LEAKAGE DETECTED! max_diff={max_causal_diff}"
     return max_causal_diff
 
 
 # ---------------------------------------------------------------------------
-# 5. Validation Kalibrasyonu (Test'e Dokunmadan!)
+# 5. Validation Calibration (Test Untouched!)
 # ---------------------------------------------------------------------------
 
 def calibrate_v2_on_validation(
@@ -872,7 +872,7 @@ def calibrate_v2_on_validation(
 ) -> V2HyperParams:
     val6 = sorted(val_articles, key=lambda a: len(a.raw_bytes), reverse=True)[:6]
     max_val_chunks = 32
-    print(f"\n=== v2 Validation Kalibrasyonu (En uzun {len(val6)} validation makalesi, Test'e dokunulmaz) ===")
+    print(f"\n=== v2 Validation Calibration (Longest {len(val6)} validation articles, Test untouched) ===")
 
     cached = []
     with torch.no_grad():
@@ -918,7 +918,7 @@ def calibrate_v2_on_validation(
                 best_kwta_bpc = mean_bpc
                 best_lr_sp, best_decay = cand_lr, cand_dec
 
-    # 2) Hiyerarşik Pitman-Yor + Uzlaşısal kNN Hiperparametreleri
+    # 2) Hierarchical Pitman-Yor + Consensus kNN Hyperparameters
     best_hp = V2HyperParams(lr_sp=best_lr_sp, decay=best_decay)
     best_hyb_bpc = float("inf")
 
@@ -968,7 +968,7 @@ def calibrate_v2_on_validation(
             best_hp = cand_hp
 
     print(
-        f"  -> Seçilen v2 Hiperparametreler: lr_sp={best_hp.lr_sp:.2f}, decay={best_hp.decay:.3f} | "
+        f"  -> Selected v2 Hyperparameters: lr_sp={best_hp.lr_sp:.2f}, decay={best_hp.decay:.3f} | "
         f"sem=({best_hp.sem_gate_center:.2f},{best_hp.sem_max_lam:.2f}), d={best_hp.py_discount:.2f}, "
         f"alpha=({best_hp.py_alpha_5:.1f},{best_hp.py_alpha_8:.1f},{best_hp.py_alpha_14:.2f})"
     )
@@ -976,7 +976,7 @@ def calibrate_v2_on_validation(
 
 
 # ---------------------------------------------------------------------------
-# 6. v2 Makale Koşucuları
+# 6. v2 Article Runners
 # ---------------------------------------------------------------------------
 
 def run_v2_system_on_article(
@@ -1075,7 +1075,7 @@ def run_v2_system_on_article(
                 kwta_v2.clear()
                 hybrid_bank.clear()
         else:
-            raise ValueError(f"Bilinmeyen v2 modu: {mode}")
+            raise ValueError(f"Unknown v2 mode: {mode}")
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -1084,7 +1084,7 @@ def run_v2_system_on_article(
 
 
 # ---------------------------------------------------------------------------
-# 7. Görselleştirme (`results/wiki_ablation_v2.png`)
+# 7. Visualization (`results/wiki_ablation_v2.png`)
 # ---------------------------------------------------------------------------
 
 def save_v2_comparison_plot(
@@ -1125,9 +1125,9 @@ def save_v2_comparison_plot(
             markersize=5.5,
         )
 
-    ax1.set_title("Makale İçi Dilim İlerledikçe BPC Eğrisi (Chunk 1..12) — v1 vs v2", fontsize=12, fontweight="bold")
-    ax1.set_xlabel("Makale İçi Dilim (Chunk İndeksi)", fontsize=10.5)
-    ax1.set_ylabel("Bit / Karakter (BPC - Düşük Daha İyi)", fontsize=10.5)
+    ax1.set_title("Intra-Article BPC Trajectory Across Chunks (Chunks 1..12) — v1 vs v2", fontsize=12, fontweight="bold")
+    ax1.set_xlabel("Intra-Article Chunk Index", fontsize=10.5)
+    ax1.set_ylabel("Bits per Character (BPC — Lower is Better)", fontsize=10.5)
     ax1.set_xticks(xs)
     ax1.grid(True, linestyle=":", alpha=0.6)
     ax1.legend(fontsize=8.3, loc="upper right", framealpha=0.93)
@@ -1138,12 +1138,12 @@ def save_v2_comparison_plot(
     ord_v = [ord_bpcs[s] for s in plot_systems]
     oov_v = [oov_bpcs[s] for s in plot_systems]
 
-    b0 = ax2.bar(x_pos - w, gen_v, w, label="Genel BPC", color="#1e293b", alpha=0.92)
-    b1 = ax2.bar(x_pos, ord_v, w, label="Sıradan Dil BPC", color="#3b82f6", alpha=0.90)
-    b2 = ax2.bar(x_pos + w, oov_v, w, label="Yeni Gerçekler (OOV) BPC", color="#ef4444", alpha=0.90)
+    b0 = ax2.bar(x_pos - w, gen_v, w, label="Overall BPC", color="#1e293b", alpha=0.92)
+    b1 = ax2.bar(x_pos, ord_v, w, label="Ordinary Language BPC", color="#3b82f6", alpha=0.90)
+    b2 = ax2.bar(x_pos + w, oov_v, w, label="Novel Facts (OOV) BPC", color="#ef4444", alpha=0.90)
 
-    ax2.set_title("Genel, Sıradan Dil ve Yeni Gerçekler (OOV) BPC — v1 vs v2", fontsize=12, fontweight="bold")
-    ax2.set_ylabel("Bit / Karakter (BPC - Düşük Daha İyi)", fontsize=10.5)
+    ax2.set_title("Overall, Ordinary Language & Novel Facts (OOV) BPC — v1 vs v2", fontsize=12, fontweight="bold")
+    ax2.set_ylabel("Bits per Character (BPC — Lower is Better)", fontsize=10.5)
     ax2.set_xticks(x_pos)
     ax2.set_xticklabels(plot_systems, rotation=24, ha="right", fontsize=8.8)
     ax2.grid(True, axis="y", linestyle=":", alpha=0.6)
@@ -1163,7 +1163,7 @@ def save_v2_comparison_plot(
             )
 
     fig.suptitle(
-        "WikiText-2 Raw v2 Mimari Sıçraması: Hiyerarşik Pitman-Yor Sonek + Dilim-İçi Uzlaşısal kNN + Mikro k-WTA (0-Backprop)",
+        "WikiText-2 Raw v2 Architectural Leap: Hierarchical Pitman-Yor Suffix + Intra-Chunk Consensus kNN + Micro k-WTA (0-Backprop)",
         fontsize=12.2,
         fontweight="bold",
         y=0.99,
@@ -1174,7 +1174,7 @@ def save_v2_comparison_plot(
 
 
 # ---------------------------------------------------------------------------
-# 8. Ana Akış
+# 8. Main Pipeline
 # ---------------------------------------------------------------------------
 
 def main() -> None:
@@ -1202,12 +1202,12 @@ def main() -> None:
     small_ckpt = root_dir / "checkpoints" / "small_core.pt"
     large_ckpt = root_dir / "checkpoints" / "static_large.pt"
     if not small_ckpt.exists() or not large_ckpt.exists():
-        raise FileNotFoundError("Önce temel modellerin checkpoint'leri üretilmelidir (checkpoints/*.pt).")
+        raise FileNotFoundError("Base model checkpoints must be generated first (checkpoints/*.pt).")
 
     print("=" * 108)
-    print(" WIKI EPHEMERAL v2 — Hiyerarşik Pitman-Yor Sonek + Dilim-İçi Uzlaşısal kNN + Mikro k-WTA (0-Backprop)")
+    print(" WIKI EPHEMERAL v2 — Hierarchical Pitman-Yor Suffix + Intra-Chunk Consensus kNN + Micro k-WTA (0-Backprop)")
     print("=" * 108)
-    print(f"Donanım       : {hw_desc}")
+    print(f"Hardware      : {hw_desc}")
 
     raw_splits = load_wikitext2_raw_lines(root_dir / "data_cache")
     train_raw_arts = split_lines_into_articles(raw_splits["train"])
@@ -1240,7 +1240,7 @@ def main() -> None:
     kwta_v2.fit_frozen_means(small_core, train_arts, args.chunk_len, amp_dtype, use_amp)
     hybrid_bank = HierarchicalPitmanYorHybridBank(device=device, topk_sem=16)
 
-    # 1. Mekanik Sıfır-Sızıntı Nedensellik Kanıtı
+    # 1. Mechanical Zero-Leakage Causality Proof
     max_causal_diff = verify_strict_byte_causality(
         small_core, ema, kwta_v2, hybrid_bank, V2HyperParams(),
         chunk_len=args.chunk_len, device=device, amp_dtype=amp_dtype, use_amp=use_amp,
@@ -1248,13 +1248,13 @@ def main() -> None:
     drift_after_test = compute_max_weight_drift(small_core, frozen_fingerprint)
     assert drift_after_test == 0.0
     print(
-        f"[Doğrulama] Mekanik Gelecek-Bozma Nedensellik Testi GEÇTİ! "
+        f"[Verification] Mechanical Future-Corruption Causality Test PASSED! "
         f"(max_causal_diff={max_causal_diff:.8f}, weight_drift={drift_after_test:.6f})"
     )
     if args.causality_only:
         return
 
-    # 2. Validation Kalibrasyonu (Test'e dokunmadan!)
+    # 2. Validation Calibration (Test untouched!)
     hp_v1 = V1HyperParams(ephem_lr=5.0e-4, lr_sp=1.00, decay=0.98, bank_gate_center=0.90, bank_max_lam=0.50)
     kwta_v1 = SparseKWTADeltaCircuit(small_core.d_model, 1024, 32, device=device)
     kwta_v1.fit_frozen_mean(small_core, train_arts, args.chunk_len, amp_dtype, use_amp)
@@ -1277,10 +1277,10 @@ def main() -> None:
                 bm, _ = run_v2_system_on_article(m, small_core, static_large, ema, kwta_v2, hybrid_bank, asub, xg, yg, hp_v2, device, amp_dtype, use_amp)
                 sb += float(bm.sum())
                 nt += bm.size
-            print(f"  [Val6 Özet] {m:<18} -> Val BPC = {sb / nt:.4f}")
+            print(f"  [Val6 Summary] {m:<18} -> Val BPC = {sb / nt:.4f}")
         return
 
-    # 3. 30 Görülmemiş Uzun Makalede Kapsamlı v1 vs v2 Benchmark'ı
+    # 3. Comprehensive v1 vs v2 Benchmark on 30 Unseen Long Articles
     eligible_test = [a for a in test_arts if len(a.raw_bytes) >= 2 * args.chunk_len + 1]
     selected_test = sorted(eligible_test, key=lambda a: len(a.raw_bytes), reverse=True)[: args.test_articles]
 
@@ -1298,16 +1298,16 @@ def main() -> None:
     ]
 
     labels = {
-        "small_frozen":       "small_frozen (854K, Sabit)",
-        "static_large":       "static_large (4.86M, Sabit)",
+        "small_frozen":       "small_frozen (854K, Fixed)",
+        "static_large":       "static_large (4.86M, Fixed)",
         "v1_delta_kwta_bank": "v1_delta_kwta_bank (0-BP)",
         "v1_lora_bank":       "v1_lora_bank (Backprop)",
-        "v2_kwta_0bp":        "v2_kwta_0bp (Mikro k-WTA)",
-        "v2_py_bank_0bp":     "v2_py_bank_0bp (PY-Hafıza)",
-        "v2_full_0bp":        "v2_full_0bp (0-BP Sabit)",
-        "small_frozen_ctx":   "small_frozen_ctx (Kayan)",
-        "static_large_ctx":   "static_large_ctx (4.86M Kayan)",
-        "v2_full_0bp_ctx":    "v2_full_0bp_ctx (0-BP Kayan)",
+        "v2_kwta_0bp":        "v2_kwta_0bp (Micro k-WTA)",
+        "v2_py_bank_0bp":     "v2_py_bank_0bp (PY-Memory)",
+        "v2_full_0bp":        "v2_full_0bp (0-BP Fixed)",
+        "small_frozen_ctx":   "small_frozen_ctx (Sliding)",
+        "static_large_ctx":   "static_large_ctx (4.86M Sliding)",
+        "v2_full_0bp_ctx":    "v2_full_0bp_ctx (0-BP Sliding)",
     }
 
     max_plot_chunks = 12
@@ -1333,7 +1333,7 @@ def main() -> None:
     regime_b_names = ["small_frozen_ctx", "static_large_ctx", "v2_full_0bp_ctx"]
 
     per_article_records = []
-    print(f"\n=== v1 vs v2 Kapsamlı Test Ablasyonu ({len(selected_test)} uzun görülmemiş makale) ===")
+    print(f"\n=== Comprehensive v1 vs v2 Test Ablation ({len(selected_test)} long unseen articles) ===")
 
     for idx_a, art in enumerate(selected_test):
         x_np, y_np, oov_np = extract_article_chunks(art, args.chunk_len)
@@ -1424,15 +1424,15 @@ def main() -> None:
 
         if (idx_a + 1) % 5 == 0 or (idx_a + 1) == len(selected_test):
             print(
-                f"  Makale {idx_a + 1:2d}/{len(selected_test)} [{art.title[:30]:<30}] | "
+                f"  Article {idx_a + 1:2d}/{len(selected_test)} [{art.title[:30]:<30}] | "
                 f"large={art_bpcs['static_large']:.3f} | v1_0bp={art_bpcs['v1_delta_kwta_bank']:.3f} | "
                 f"v2_0bp={art_bpcs['v2_full_0bp']:.3f} || "
                 f"large_ctx={art_bpcs['static_large_ctx']:.3f} | v2_0bp_ctx={art_bpcs['v2_full_0bp_ctx']:.3f}"
             )
 
-    # 4. Sıfır Ağırlık Kayması Garantisi
+    # 4. Zero Weight-Drift Guarantee
     max_weight_drift = compute_max_weight_drift(small_core, frozen_fingerprint)
-    assert max_weight_drift == 0.0, f"Ağırlık kayması: {max_weight_drift}"
+    assert max_weight_drift == 0.0, f"Weight drift detected: {max_weight_drift}"
 
     overall_bpc = {s: tot_sum[s] / max(1, tot_cnt[s]) for s in all_systems}
     ord_bpc = {s: ord_sum[s] / max(1, ord_cnt[s]) for s in all_systems}
@@ -1441,12 +1441,12 @@ def main() -> None:
     chunk_curves = {s: chunk_sum[s] / np.maximum(1, chunk_cnt[s]) for s in all_systems}
 
     print("\n" + "=" * 124)
-    print(" REJİM A — SABİT 256-BYTE DİLİM (v1 İle %100 Aynı Çekirdek Girdileri, Saf Adaptasyon Mimarisi Kıyaslaması)")
+    print(" REGIME A — FIXED 256-BYTE CHUNKS (100% Identical Core Inputs to v1, Pure Adaptation Architecture Comparison)")
     print("=" * 124)
     hdr_a = (
-        f"{'Sistem':<20} | {'Genel BPC':>9} | {'Sıradan BPC':>11} | "
-        f"{'Yeni(OOV) BPC':>13} | {'Hız (ms/mak)':>12} | "
-        f"{'1.lik (RejimA)':>14} | {'>StaticLarge':>12}"
+        f"{'System':<20} | {'Total BPC':>9} | {'Ord. BPC':>11} | "
+        f"{'Novel(OOV)BPC':>13} | {'Time(ms/art)':>12} | "
+        f"{'Wins(RegimeA)':>14} | {'>StaticLarge':>12}"
     )
     print(hdr_a)
     print("-" * 124)
@@ -1459,12 +1459,12 @@ def main() -> None:
         )
 
     print("\n" + "=" * 124)
-    print(" REJİM B — KESİNTİSİZ KAYAN BAĞLAM PENCERESİ (Hem 4.86M StaticLarge Hem 854K SmallCore 128B Örtüşmeli)")
+    print(" REGIME B — CONTINUOUS SLIDING CONTEXT WINDOW (Both 4.86M StaticLarge & 854K SmallCore w/ 128B Overlap)")
     print("=" * 124)
     hdr_b = (
-        f"{'Sistem':<20} | {'Genel BPC':>9} | {'Sıradan BPC':>11} | "
-        f"{'Yeni(OOV) BPC':>13} | {'Hız (ms/mak)':>12} | "
-        f"{'1.lik (RejimB)':>14} | {'>Large_Ctx':>12}"
+        f"{'System':<20} | {'Total BPC':>9} | {'Ord. BPC':>11} | "
+        f"{'Novel(OOV)BPC':>13} | {'Time(ms/art)':>12} | "
+        f"{'Wins(RegimeB)':>14} | {'>Large_Ctx':>12}"
     )
     print(hdr_b)
     print("-" * 124)
@@ -1477,8 +1477,8 @@ def main() -> None:
         )
     print("-" * 124)
     print(
-        f"Mekanik Nedensellik Sızıntısı = {max_causal_diff:.8f} | "
-        f"Donmuş Çekirdek Erime Kayması = {max_weight_drift:.6f}"
+        f"Mechanical Causality Leakage = {max_causal_diff:.8f} | "
+        f"Frozen Core Weight Drift = {max_weight_drift:.6f}"
     )
     print("=" * 124)
 
@@ -1503,7 +1503,7 @@ def main() -> None:
         overall_bpcs=overall_bpc,
         max_plot_chunks=max_plot_chunks,
     )
-    print(f"\n[v2 Grafik Kaydedildi] -> {out_plot}")
+    print(f"\n[v2 Plot Saved] -> {out_plot}")
 
     best_rec = max(
         per_article_records,
@@ -1512,13 +1512,13 @@ def main() -> None:
     x_art = best_rec["article"]
     bx = best_rec["bpcs"]
     print("\n" + "=" * 108)
-    print(f" v2 CANLI MAKALE RÖNTGENİ: = {x_art.title} = ({len(x_art.raw_bytes):,} byte)")
+    print(f" v2 LIVE ARTICLE X-RAY: = {x_art.title} = ({len(x_art.raw_bytes):,} bytes)")
     print(
-        f" Sabit Dilim  -> static_large: {bx['static_large']:.4f} | v1_0bp: {bx['v1_delta_kwta_bank']:.4f} | "
+        f" Fixed Chunks    -> static_large: {bx['static_large']:.4f} | v1_0bp: {bx['v1_delta_kwta_bank']:.4f} | "
         f"v2_full_0bp: {bx['v2_full_0bp']:.4f} ({bx['v2_full_0bp'] - bx['static_large']:+.4f})"
     )
     print(
-        f" Kayan Bağlam -> static_large_ctx: {bx['static_large_ctx']:.4f} | "
+        f" Sliding Context -> static_large_ctx: {bx['static_large_ctx']:.4f} | "
         f"v2_full_0bp_ctx: {bx['v2_full_0bp_ctx']:.4f} ({bx['v2_full_0bp_ctx'] - bx['static_large_ctx']:+.4f})"
     )
     print("=" * 108)
@@ -1529,14 +1529,14 @@ def main() -> None:
         bpc_adapt=best_rec["flat_v2_full_0bp_ctx"],
         top_n=12,
     )
-    print(f"\n  [v2_full_0bp_ctx (854K, 0-BP) vs static_large_ctx (4.86M) — En Yüksek Kazançlı 12 Kelime]")
+    print(f"\n  [v2_full_0bp_ctx (854K, 0-BP) vs static_large_ctx (4.86M) — Top 12 Words by Total Bit Gain]")
     print(
-        f"  {'#':>2} | {'Kelime (ASCII)':<22} | {'Geçiş':>5} | {'Tip':<5} | "
-        f"{'Large_Ctx BPC':>15} | {'v2_0BP BPC':>11} | {'Toplam Kazanç (bit)':>19}"
+        f"  {'#':>2} | {'Word (ASCII)':<22} | {'Count':>5} | {'Type':<5} | "
+        f"{'Large_Ctx BPC':>15} | {'v2_0BP BPC':>11} | {'Total Gain (bits)':>19}"
     )
     print("  " + "-" * 94)
     for r_i, (w_str, cnt, is_oov, ref_b, adp_b, gain_bits) in enumerate(top12, start=1):
-        tag = "OOV" if is_oov else "Sık"
+        tag = "OOV" if is_oov else "Freq"
         print(
             f"  {r_i:>2} | {w_str[:22]:<22} | {cnt:>5d} | {tag:<5} | "
             f"{ref_b:>15.3f} | {adp_b:>11.3f} | {gain_bits:>+19.2f}"

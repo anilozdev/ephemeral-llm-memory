@@ -2,10 +2,10 @@
 """
 wiki_ephemeral_bench.py
 =======================
-Gerçek Wikipedia makaleleri (WikiText-2 Raw) üzerinde "Küçük Donmuş Çekirdek"
-tabanlı anlık adaptasyon mimarilerini (Backprop Eriyen LoRA, 0-Backprop Seyrek
-k-WTA Delta Devresi ve Donmuş-Anahtarlı Dış kNN Hafıza) 5.7x büyük statik bir
-Transformer ile sızıntısız kıyaslayan yerel PyTorch GPU benchmark'ı.
+Leak-free local PyTorch GPU benchmark on real Wikipedia articles (WikiText-2 Raw),
+comparing "Small Frozen Core" ephemeral test-time adaptation architectures
+(Backprop Ephemeral LoRA, 0-Backprop Sparse k-WTA Delta Circuit, and Frozen-Key
+External kNN Memory) against a 5.7x larger static Transformer.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ IS_ROCM = getattr(torch.version, "hip", None) is not None
 
 
 # ---------------------------------------------------------------------------
-# 1. Donanım & Rastgelelik Yardımcıları
+# 1. Hardware & Reproducibility Utilities
 # ---------------------------------------------------------------------------
 
 def set_seed(seed: int = 42) -> None:
@@ -54,7 +54,7 @@ def detect_device_and_amp() -> Tuple[torch.device, torch.dtype, bool, str]:
         dev_name = torch.cuda.get_device_name(0)
         hip_ver = getattr(torch.version, "hip", None)
         if hip_ver is not None:
-            # ROCm/HIP gfx1201 üzerinde head_dim=32 SDPA kararlılığı için MATH SDPA çekirdeğini etkinleştir
+            # Enable MATH SDPA backend for head_dim=32 SDPA stability on ROCm/HIP gfx1201
             torch.backends.cuda.enable_flash_sdp(False)
             torch.backends.cuda.enable_mem_efficient_sdp(False)
             torch.backends.cuda.enable_math_sdp(True)
@@ -68,7 +68,7 @@ def detect_device_and_amp() -> Tuple[torch.device, torch.dtype, bool, str]:
 
 
 # ---------------------------------------------------------------------------
-# 2. Veri Seti İndirme, Sızıntısız Makale Bölümleme & OOV Byte Maskesi
+# 2. Dataset Download, Leak-Free Article Splitting & OOV Byte Mask
 # ---------------------------------------------------------------------------
 
 PARQUET_FALLBACK_URLS = {
@@ -77,7 +77,7 @@ PARQUET_FALLBACK_URLS = {
     "test": "https://huggingface.co/datasets/Salesforce/wikitext/resolve/refs%2Fconvert%2Fparquet/wikitext-2-raw-v1/test/0000.parquet",
 }
 
-# Üst düzey Wikipedia makale başlığı: ` = Başlık = ` (alt başlık ` = = Alt = = ` hariç)
+# Top-level Wikipedia article header: ` = Title = ` (excluding subheaders ` = = Sub = = `)
 TOP_HEADER_RE = re.compile(r"^\s*=\s+([^=].*?)\s+=\s*$")
 WORD_BYTES_RE = re.compile(rb"[A-Za-z0-9]+")
 
@@ -86,11 +86,11 @@ WORD_BYTES_RE = re.compile(rb"[A-Za-z0-9]+")
 class WikiArticle:
     title: str
     raw_bytes: np.ndarray       # uint8 [L]
-    oov_byte_mask: np.ndarray   # bool  [L], True ise eğitimde nadir/görülmemiş kelime byte'ı
+    oov_byte_mask: np.ndarray   # bool  [L], True if byte belongs to a rare/unseen word in training
 
 
 def load_wikitext2_raw_lines(cache_dir: Path) -> Dict[str, List[str]]:
-    """Birincil: HuggingFace `datasets`. Yedek: doğrudan Parquet URL'leri."""
+    """Primary: HuggingFace `datasets`. Fallback: direct Parquet URLs."""
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     try:
         from datasets import load_dataset
@@ -100,7 +100,7 @@ def load_wikitext2_raw_lines(cache_dir: Path) -> Dict[str, List[str]]:
             for split in ("train", "validation", "test")
         }
     except Exception as e:
-        print(f"[Bilgi] `datasets` yüklemesi başarısız ({e}); yedek Parquet URL'leri kullanılıyor...")
+        print(f"[Info] `datasets` load failed ({e}); falling back to direct Parquet URLs...")
         import pyarrow.parquet as pq
         parquet_dir = cache_dir / "parquet_fallback"
         parquet_dir.mkdir(parents=True, exist_ok=True)
@@ -108,7 +108,7 @@ def load_wikitext2_raw_lines(cache_dir: Path) -> Dict[str, List[str]]:
         for split, url in PARQUET_FALLBACK_URLS.items():
             local_file = parquet_dir / f"{split}.parquet"
             if not local_file.exists():
-                print(f"  İndiriliyor: {url} -> {local_file}")
+                print(f"  Downloading: {url} -> {local_file}")
                 urllib.request.urlretrieve(url, str(local_file))
             table = pq.read_table(local_file, columns=["text"])
             splits[split] = table.column("text").to_pylist()
@@ -116,7 +116,7 @@ def load_wikitext2_raw_lines(cache_dir: Path) -> Dict[str, List[str]]:
 
 
 def split_lines_into_articles(lines: List[str]) -> List[Tuple[str, bytes]]:
-    """Satırları üst düzey `= Başlık =` sınırlarından bağımsız makalelere böler."""
+    """Splits lines into independent articles at top-level `= Title =` boundaries."""
     articles: List[Tuple[str, bytes]] = []
     cur_title: Optional[str] = None
     cur_lines: List[str] = []
@@ -141,7 +141,7 @@ def split_lines_into_articles(lines: List[str]) -> List[Tuple[str, bytes]]:
 
 
 def build_seen_words(train_raw_articles: List[Tuple[str, bytes]], min_freq: int = 3) -> set:
-    """Train makalelerinde en az `min_freq` kez geçen kelimelerden `seen_words` kümesi üretir."""
+    """Builds the `seen_words` set from words appearing at least `min_freq` times in train articles."""
     counts: collections.Counter = collections.Counter()
     for _, b in train_raw_articles:
         for m in WORD_BYTES_RE.finditer(b):
@@ -153,7 +153,7 @@ def annotate_articles(
     raw_articles: List[Tuple[str, bytes]],
     seen_words: set,
 ) -> List[WikiArticle]:
-    """Her makale için uint8 byte dizisi ve kelime bazlı `oov_byte_mask` üretir."""
+    """Produces a uint8 byte array and word-level `oov_byte_mask` for each article."""
     out: List[WikiArticle] = []
     for title, b in raw_articles:
         arr = np.frombuffer(b, dtype=np.uint8).copy()
@@ -168,8 +168,8 @@ def annotate_articles(
 
 class ArticleBatchSampler:
     """
-    Sadece `train` makaleleri içinden (makale sınırlarını asla aşmadan)
-    rastgele `chunk_len + 1` uzunluklu byte pencereleri örnekler.
+    Samples random byte windows of length `chunk_len + 1` strictly within `train`
+    articles (never crossing article boundaries).
     """
 
     def __init__(self, articles: List[WikiArticle], chunk_len: int, device: torch.device):
@@ -181,7 +181,7 @@ class ArticleBatchSampler:
             n = len(art.raw_bytes)
             if n >= win:
                 valid_arrays.append(art.raw_bytes)
-                # Bu makale içindeki geçerli başlangıç indeksleri: [offset, offset + n - win]
+                # Valid start indices within this article: [offset, offset + n - win]
                 starts = np.arange(offset, offset + n - win + 1, dtype=np.int64)
                 valid_starts.append(starts)
                 offset += n
@@ -203,13 +203,13 @@ class ArticleBatchSampler:
 
 
 # ---------------------------------------------------------------------------
-# 3. Modeller: EphemeralLinear & ByteWikiLM (GPT-2 Başlatması)
+# 3. Models: EphemeralLinear & ByteWikiLM (GPT-2 Initialization)
 # ---------------------------------------------------------------------------
 
 class EphemeralLinear(nn.Module):
     """
-    Her doğrusal katmanda opsiyonel geçici (A, B) düşük-ranklı ekleme destekleyen Linear.
-    Donmuş temel ağırlığa (self.weight) asla dokunulmaz.
+    Linear layer supporting an optional ephemeral low-rank (A, B) adapter.
+    The frozen base weight (self.weight) is never modified.
     """
 
     def __init__(self, in_features: int, out_features: int, bias: bool = False):
@@ -222,8 +222,8 @@ class EphemeralLinear(nn.Module):
         else:
             self.register_parameter("bias", None)
 
-        # Geçici LoRA tensörleri state_dict / named_parameters kirliliği yaratmaması için
-        # normal Python özniteliği olarak tutulur (donmuş çekirdekten tamamen izole).
+        # Ephemeral LoRA tensors are stored as plain Python attributes so they do not
+        # pollute state_dict / named_parameters (strictly isolated from the frozen core).
         self.lora_A: Optional[torch.Tensor] = None
         self.lora_B: Optional[torch.Tensor] = None
         self.lora_scale: float = 1.0
@@ -233,8 +233,8 @@ class EphemeralLinear(nn.Module):
         gen = torch.Generator(device=device)
         gen.manual_seed(1337 + seed_offset)
         std_a = 1.0 / math.sqrt(self.in_features)
-        # FP16/BF16 değil, kararlı AdamW güncellemesi veya 16-bit depolama:
-        # Parametre boyutu: [in, r] + [r, out] (4 katman * d=128, r=8 -> 65,536 param = 128 KB fp16/bf16)
+        # FP32 master weights for stable AdamW updates (compact 16-bit footprint when serialized):
+        # Parameter count: [in, r] + [r, out] (4 layers * d=128, r=8 -> 65,536 params = 128 KB in fp16/bf16)
         self.lora_A = (torch.randn(self.in_features, rank, device=device, generator=gen, dtype=torch.float32) * std_a).requires_grad_(True)
         self.lora_B = torch.zeros(rank, self.out_features, device=device, dtype=torch.float32, requires_grad=True)
         self.lora_scale = (alpha if alpha is not None else float(2 * rank)) / float(rank)
@@ -306,7 +306,7 @@ class CausalTransformerBlock(nn.Module):
 
 class ByteWikiLM(nn.Module):
     """
-    GPT-2 başlatmalı, weight-tied, causal SDPA tabanlı byte-düzeyi dil modeli.
+    GPT-2 initialized, weight-tied, causal SDPA byte-level language model.
     """
 
     def __init__(
@@ -413,7 +413,7 @@ def freeze_model(model: nn.Module) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Temel Model Eğitimi (Sadece Train Split)
+# 4. Base Model Pretraining (Train Split Only)
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -456,7 +456,7 @@ def train_base_model(
     ckpt_path: Path,
 ) -> None:
     init_bpc = estimate_bpc_on_sampler(model, val_sampler, batch_size, device, amp_dtype, use_amp, n_batches=6)
-    print(f"\n[{name}] Parametre: {count_parameters(model):,} | Başlangıç Val BPC: {init_bpc:.4f} (Hedef ~8.00 BPC)")
+    print(f"\n[{name}] Parameters: {count_parameters(model):,} | Initial Val BPC: {init_bpc:.4f} (Expected ~8.00 BPC)")
 
     decay_params = [p for n, p in model.named_parameters() if p.dim() >= 2]
     nodecay_params = [p for n, p in model.named_parameters() if p.dim() < 2]
@@ -519,9 +519,9 @@ def train_base_model(
             val_bpc = estimate_bpc_on_sampler(model, val_sampler, batch_size, device, amp_dtype, use_amp, n_batches=8)
             dt = time.perf_counter() - t0
             print(
-                f"  [{name}] Adım {step + 1:4d}/{steps} | "
+                f"  [{name}] Step {step + 1:4d}/{steps} | "
                 f"Train BPC: {avg_bpc:.4f} | Val BPC: {val_bpc:.4f} | "
-                f"LR: {lr:.2e} | Süre: {dt:.1f}s"
+                f"LR: {lr:.2e} | Time: {dt:.1f}s"
             )
 
     freeze_model(model)
@@ -538,20 +538,20 @@ def train_base_model(
         },
         ckpt_path,
     )
-    print(f"  [{name}] Kaydedildi ve donduruldu -> {ckpt_path}")
+    print(f"  [{name}] Saved and frozen -> {ckpt_path}")
 
 
 # ---------------------------------------------------------------------------
-# 5. Geçici Adaptasyon Devreleri (0-Backprop k-WTA Delta & Frozen-Key kNN Bank)
+# 5. Ephemeral Adaptation Circuits (0-Backprop k-WTA Delta & Frozen-Key kNN Bank)
 # ---------------------------------------------------------------------------
 
 class SparseKWTADeltaCircuit:
     """
-    0-Backprop Seyrek k-WTA Delta Devresi:
-    - Sabit sütun-normalize rastgele projeksiyon P_rand: [d_model, kwta_dim]
-    - En büyük kwta_k aktivasyonu (ReLU + L2 normalize) -> seyrek kod s_t
-    - Sabit boyutlu hızlı ağırlık matrisi W_sp: [kwta_dim, 256] (fp16, 512 KB)
-    - Güncelleme: 0-backprop analitik delta geçişi.
+    0-Backprop Sparse k-WTA Delta Circuit:
+    - Fixed column-normalized random projection P_rand: [d_model, kwta_dim]
+    - Top kwta_k activations (ReLU + L2 normalization) -> sparse code s_t
+    - Fixed-size fast-weight matrix W_sp: [kwta_dim, 256] (fp16, 512 KB)
+    - Update rule: 0-backprop analytic delta pass.
     """
 
     def __init__(
@@ -570,7 +570,7 @@ class SparseKWTADeltaCircuit:
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
         p_rand = torch.randn(d_model, kwta_dim, device=device, generator=gen, dtype=torch.float32)
-        self.P_rand = F.normalize(p_rand, p=2, dim=0, eps=1e-8)  # Sütun-normalize, sabit
+        self.P_rand = F.normalize(p_rand, p=2, dim=0, eps=1e-8)  # Column-normalized, fixed
         self.h_train_mean = torch.zeros(1, d_model, device=device, dtype=torch.float32)
         self.W_sp: Optional[torch.Tensor] = None
 
@@ -583,7 +583,7 @@ class SparseKWTADeltaCircuit:
         amp_dtype: torch.dtype,
         use_amp: bool,
     ) -> None:
-        """Sadece train makalelerinden donmuş h_frozen ortalamasını hesaplar (0 sızıntı)."""
+        """Computes the frozen h_frozen mean strictly from train articles (0 leakage)."""
         xs = []
         for art in train_articles[:32]:
             if len(art.raw_bytes) >= chunk_len + 1:
@@ -596,7 +596,7 @@ class SparseKWTADeltaCircuit:
         self.h_train_mean = hf.float().mean(dim=(0, 1), keepdim=False).unsqueeze(0)
 
     def reset(self) -> None:
-        # Makale başında sıfırla başlayan [kwta_dim, 256] fp16 (1024x256x2 = 512 KB)
+        # Zero-initialized [kwta_dim, 256] fp16 matrix at the start of each article (1024x256x2 = 512 KB)
         self.W_sp = torch.zeros(self.kwta_dim, 256, device=self.device, dtype=torch.float16)
 
     def clear(self) -> None:
@@ -604,7 +604,7 @@ class SparseKWTADeltaCircuit:
 
     @torch.no_grad()
     def encode_sparse(self, h_frozen: torch.Tensor) -> torch.Tensor:
-        """h_frozen: [T, d_model] -> s_t: [T, kwta_dim] (float32, L2-norm=1, kwta_k-seyrek)."""
+        """h_frozen: [T, d_model] -> s_t: [T, kwta_dim] (float32, unit L2-norm, kwta_k-sparse)."""
         h_centered = h_frozen.float() - self.h_train_mean
         h_norm = F.normalize(h_centered, p=2, dim=-1, eps=1e-6)
         z = F.relu(h_norm @ self.P_rand)  # [T, kwta_dim]
@@ -632,11 +632,11 @@ class SparseKWTADeltaCircuit:
         n_passes: int = 2,
     ) -> None:
         """
-        Okunan dilimde n_passes (2-3) analitik delta geçişi:
+        Runs n_passes (2-3) analytic delta passes over the observed chunk:
           err = one_hot(y) - softmax(logits_frozen + s_t @ W_sp)
           W_sp = decay * W_sp + lr_sp * (s_eff.T @ err)
-        Aktif özellik sayısına (active_counts >= 1) bölünerek Cauchy-Schwarz ile spektral
-        yarıçap <= 1.0 garanti altına alınır; tekil (nadir/OOV) kelimelerde tam 1.0 güç korunur.
+        Dividing by active feature counts (active_counts >= 1) bounds the spectral radius
+        <= 1.0 by Cauchy-Schwarz while preserving full 1.0 update gain on singleton (rare/OOV) tokens.
         """
         assert self.W_sp is not None
         y_oh = F.one_hot(y, num_classes=256).float()  # [T, 256]
@@ -656,9 +656,9 @@ class SparseKWTADeltaCircuit:
 
 class FrozenKeyKNNBank:
     """
-    Donmuş-Anahtarlı Dış kNN Hafıza:
-    - Anahtarlar (K_mem) ve Sorgular (Q) HER ZAMAN donmuş small_core'un son LayerNorm
-      çıktısından (h_frozen) L2-normalize edilerek üretilir (0 Anahtar Kayması).
+    Frozen-Key External kNN Memory:
+    - Keys (K_mem) and Queries (Q) are ALWAYS produced by L2-normalizing the final
+      LayerNorm output (h_frozen) of the frozen small_core (0 Key Drift).
     """
 
     def __init__(
@@ -714,7 +714,7 @@ class FrozenKeyKNNBank:
         max_lam: float,
     ) -> torch.Tensor:
         """
-        Taban olasılık dağılımı ile h_frozen tabanlı kNN dağılımını karıştırır:
+        Interpolates the base probability distribution with the h_frozen-queried kNN distribution:
           p_mix = (1 - lam) * softmax(base_logits) + lam * p_knn
         """
         p_base = F.softmax(base_logits.float(), dim=-1)
@@ -739,7 +739,7 @@ class FrozenKeyKNNBank:
 
 
 # ---------------------------------------------------------------------------
-# 6. Nedensel Makale Değerlendirici & Validation Kalibrasyonu
+# 6. Causal Article Evaluator & Validation Calibration
 # ---------------------------------------------------------------------------
 
 SYSTEM_NAMES = [
@@ -758,7 +758,7 @@ SYSTEM_LABELS_TR = {
     "ephem_lora": "ephem_lora (Backprop LoRA)",
     "delta_kwta_0bp": "delta_kwta_0bp (0-BP k-WTA)",
     "bank_only": "bank_only (Frozen kNN)",
-    "delta_kwta_bank": "delta_kwta_bank (0-BP Tam)",
+    "delta_kwta_bank": "delta_kwta_bank (0-BP Full)",
     "lora_bank": "lora_bank (LoRA + kNN)",
 }
 
@@ -773,7 +773,7 @@ class HyperParams:
 
 
 def logits_to_token_bpc(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """Her hedef byte için BPC (bit/karakter) vektörü [T] döndürür."""
+    """Returns per-target-byte BPC (bits per character) vector [T]."""
     loss_nats = F.cross_entropy(logits.float(), y, reduction="none")
     return loss_nats / math.log(2.0)
 
@@ -785,11 +785,11 @@ def probs_to_token_bpc(probs: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 def extract_article_chunks(article: WikiArticle, chunk_len: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Makaleyi ayrık `chunk_len` byte'lık nedensel dilimlere ayırır.
-    Döndürür:
+    Splits an article into disjoint causal chunks of `chunk_len` bytes.
+    Returns:
       x_chunks:   [N_chunks, chunk_len] uint8
       y_chunks:   [N_chunks, chunk_len] uint8
-      oov_chunks: [N_chunks, chunk_len] bool (hedef byte y'nin OOV maskesi)
+      oov_chunks: [N_chunks, chunk_len] bool (OOV mask of target byte y)
     """
     L = len(article.raw_bytes)
     n_chunks = (L - 1) // chunk_len
@@ -811,7 +811,7 @@ def update_ephemeral_lora_step(
     use_amp: bool,
     n_steps: int = 2,
 ) -> None:
-    """Son 4 dilimlik kayan tamponda 2 AdamW adımıyla sadece geçici LoRA ağırlıklarını günceller."""
+    """Updates only the ephemeral LoRA weights via 2 AdamW steps over a 4-chunk sliding buffer."""
     bx = torch.stack(list(sliding_x), dim=0)  # [<=4, chunk_len]
     by = torch.stack(list(sliding_y), dim=0)  # [<=4, chunk_len]
 
@@ -837,15 +837,15 @@ def calibrate_on_validation(
     use_amp: bool,
 ) -> HyperParams:
     """
-    Validation split'inden en uzun 6 makalede (Test'e dokunmadan!) grid-search kalibrasyonu:
-      - ephem_lr ∈ [5e-4, 1.5e-3, 3e-3]
-      - delta_kwta: lr_sp ∈ [0.4, 0.7, 1.0], decay ∈ [0.95, 0.98]
-      - kNN Bank: bank_gate_center ∈ [0.78, 0.85, 0.90], bank_max_lam ∈ [0.35, 0.50]
+    Grid-search calibration on the 6 longest validation articles (never touching Test!):
+      - ephem_lr in [5e-4, 1.5e-3, 3e-3]
+      - delta_kwta: lr_sp in [0.4, 0.7, 1.0], decay in [0.95, 0.98]
+      - kNN Bank: bank_gate_center in [0.78, 0.85, 0.90], bank_max_lam in [0.35, 0.50]
     """
     val6 = sorted(val_articles, key=lambda a: len(a.raw_bytes), reverse=True)[:6]
-    print(f"\n=== Validation Kalibrasyonu (En uzun {len(val6)} validation makalesi, Test'e dokunulmaz) ===")
+    print(f"\n=== Validation Calibration (Longest {len(val6)} validation articles, Test untouched) ===")
 
-    # 1) Donmuş small_core çıktılarını (logits_frozen, h_frozen, s_t) 6 validation makalesi için önbelleğe al
+    # 1) Cache frozen small_core outputs (logits_frozen, h_frozen, s_t) for the 6 validation articles
     max_val_chunks = 32
     cached_val = []
     with torch.no_grad():
@@ -857,7 +857,7 @@ def calibrate_on_validation(
             y_all = torch.from_numpy(y_np).to(device=device, dtype=torch.long)
 
             lf_list, hf_list, st_list = [], [], []
-            # Toplu (batched) donmuş ileri geçiş — nedensellik dilim içi tam korunur
+            # Batched frozen forward pass — intra-chunk causality is strictly preserved
             bs = 64
             for i in range(0, len(x_all), bs):
                 xb = x_all[i : i + bs]
@@ -974,7 +974,7 @@ def calibrate_on_validation(
         bank_max_lam=best_lam,
     )
     print(
-        f"  -> Seçilen Hiperparametreler: ephem_lr={hp.ephem_lr:.1e} | "
+        f"  -> Selected Hyperparameters: ephem_lr={hp.ephem_lr:.1e} | "
         f"lr_sp={hp.lr_sp:.2f}, decay={hp.decay:.2f} | "
         f"gate_center={hp.bank_gate_center:.2f}, max_lam={hp.bank_max_lam:.2f}"
     )
@@ -982,7 +982,7 @@ def calibrate_on_validation(
 
 
 # ---------------------------------------------------------------------------
-# 7. 7-Yollu Sızıntısız Test Değerlendirmesi
+# 7. 7-Way Leak-Free Test Evaluation
 # ---------------------------------------------------------------------------
 
 def run_single_system_on_article(
@@ -1000,12 +1000,11 @@ def run_single_system_on_article(
     use_amp: bool,
 ) -> Tuple[np.ndarray, float]:
     """
-    Tek bir test makalesinde tek bir sistemi sıkı nedensellik ile (ÖNCE tahmin/kayıp,
-    SONRA güncelleme; makale bitince tam erime/temizlik) koşar.
-    Döndürür:
-      token_bpc: [N_chunks, chunk_len] float32 numpy
-      adapt_ms:  Bu makalede harcanan adaptasyon ek süresi (ms; donmuş sistemlerde 0.0,
-                 veya toplam makale işleme süresi de ayrıca ölçülür)
+    Evaluates a single system on a single test article under strict causality
+    (FIRST predict/score, THEN update; full ephemeral teardown/reset at article end).
+    Returns:
+      token_bpc: [N_chunks, chunk_len] float32 numpy array
+      adapt_ms:  Total wall-clock processing time (ms) on this article
     """
     n_chunks, chunk_len = x_gpu.shape
     bpc_out = torch.empty((n_chunks, chunk_len), device=device, dtype=torch.float32)
@@ -1035,12 +1034,12 @@ def run_single_system_on_article(
         sliding_y: collections.deque = collections.deque(maxlen=4)
         try:
             for k in range(n_chunks):
-                # 1) ÖNCE tahmin ve BPC ölçümü (0 gelecek sızıntısı)
+                # 1) FIRST predict and measure BPC (0 future leakage)
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     logits, _ = small_core(x_gpu[k : k + 1], use_lora=True)
                 bpc_out[k] = logits_to_token_bpc(logits[0], y_gpu[k])
 
-                # 2) SONRA kayan tamponda 2 AdamW adımıyla güncelleme
+                # 2) THEN update via 2 AdamW steps on the sliding buffer
                 sliding_x.append(x_gpu[k])
                 sliding_y.append(y_gpu[k])
                 update_ephemeral_lora_step(
@@ -1048,7 +1047,7 @@ def run_single_system_on_article(
                     device=device, amp_dtype=amp_dtype, use_amp=use_amp, n_steps=2,
                 )
         finally:
-            # 3) Makale sonu tam erime
+            # 3) Full ephemeral teardown at article end
             small_core.clear_ephemeral_lora()
             del lora_opt, lora_params
 
@@ -1057,7 +1056,7 @@ def run_single_system_on_article(
         try:
             with torch.no_grad():
                 for k in range(n_chunks):
-                    # 1) ÖNCE donmuş h_frozen + seyrek s_t ile tahmin
+                    # 1) FIRST predict using frozen h_frozen + sparse code s_t
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                         lf, hf = small_core(x_gpu[k : k + 1], use_lora=False)
                     lf_0, hf_0 = lf[0].float(), hf[0].float()
@@ -1065,7 +1064,7 @@ def run_single_system_on_article(
                     logits = kwta_circuit.predict_logits(lf_0, st_k)
                     bpc_out[k] = logits_to_token_bpc(logits, y_gpu[k])
 
-                    # 2) SONRA 0-backprop analitik delta güncellemesi
+                    # 2) THEN apply 0-backprop analytic delta update
                     kwta_circuit.update(lf_0, st_k, y_gpu[k], lr_sp=hp.lr_sp, decay=hp.decay, n_passes=2)
         finally:
             kwta_circuit.clear()
@@ -1075,7 +1074,7 @@ def run_single_system_on_article(
         try:
             with torch.no_grad():
                 for k in range(n_chunks):
-                    # 1) ÖNCE donmuş h_frozen ile dış hafıza sorgusu + tahmin
+                    # 1) FIRST query external memory with frozen h_frozen and predict
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                         lf, hf = small_core(x_gpu[k : k + 1], use_lora=False)
                     lf_0, hf_0 = lf[0].float(), hf[0].float()
@@ -1084,19 +1083,19 @@ def run_single_system_on_article(
                     )
                     bpc_out[k] = probs_to_token_bpc(probs, y_gpu[k])
 
-                    # 2) SONRA donmuş h_frozen ve gerçek sonraki byte'ları bankaya ekle
+                    # 2) THEN append frozen h_frozen and ground-truth next bytes to the bank
                     knn_bank.add(hf_0, y_gpu[k])
         finally:
             knn_bank.clear()
 
     elif sys_name == "delta_kwta_bank":
-        # Tamamen backprop'suz hibrit: 0-Backprop k-WTA Delta + Donmuş-Anahtarlı kNN Bank
+        # Purely 0-backprop hybrid: 0-Backprop k-WTA Delta + Frozen-Key kNN Bank
         kwta_circuit.reset()
         knn_bank.reset()
         try:
             with torch.no_grad():
                 for k in range(n_chunks):
-                    # 1) ÖNCE tahmin
+                    # 1) FIRST predict
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                         lf, hf = small_core(x_gpu[k : k + 1], use_lora=False)
                     lf_0, hf_0 = lf[0].float(), hf[0].float()
@@ -1107,7 +1106,7 @@ def run_single_system_on_article(
                     )
                     bpc_out[k] = probs_to_token_bpc(probs, y_gpu[k])
 
-                    # 2) SONRA her iki 0-backprop belleği güncelle
+                    # 2) THEN update both 0-backprop memories
                     kwta_circuit.update(lf_0, st_k, y_gpu[k], lr_sp=hp.lr_sp, decay=hp.decay, n_passes=2)
                     knn_bank.add(hf_0, y_gpu[k])
         finally:
@@ -1115,9 +1114,9 @@ def run_single_system_on_article(
             knn_bank.clear()
 
     elif sys_name == "lora_bank":
-        # Backprop Eriyen LoRA + Donmuş-Anahtarlı Dış kNN Hafıza
-        # KRİTİK KURAL 1: kNN anahtar ve sorguları ASLA eriyen devreden alınmaz;
-        # her zaman donmuş small_core'un h_frozen çıktısından üretilir!
+        # Backprop Ephemeral LoRA + Frozen-Key External kNN Memory
+        # CRITICAL RULE 1: kNN keys and queries are NEVER drawn from the adapting circuit;
+        # they are always produced from the frozen small_core's h_frozen representations!
         lora_params = small_core.init_ephemeral_lora(rank=rank)
         lora_opt = torch.optim.AdamW(lora_params, lr=hp.ephem_lr, weight_decay=0.01)
         sliding_x = collections.deque(maxlen=4)
@@ -1125,7 +1124,7 @@ def run_single_system_on_article(
         knn_bank.reset()
         try:
             for k in range(n_chunks):
-                # 1) ÖNCE donmuş h_frozen (anahtar/sorgu için) ve LoRA logits (taban tahmin için)
+                # 1) FIRST compute frozen h_frozen (for keys/queries) and LoRA logits (for base prediction)
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     _, hf = small_core(x_gpu[k : k + 1], use_lora=False)
                     logits_lora, _ = small_core(x_gpu[k : k + 1], use_lora=True)
@@ -1135,7 +1134,7 @@ def run_single_system_on_article(
                 )
                 bpc_out[k] = probs_to_token_bpc(probs, y_gpu[k])
 
-                # 2) SONRA LoRA (2 AdamW adımı) ve kNN Bank (h_frozen ile!) güncellenir
+                # 2) THEN update LoRA (2 AdamW steps) and kNN Bank (using h_frozen!)
                 sliding_x.append(x_gpu[k])
                 sliding_y.append(y_gpu[k])
                 update_ephemeral_lora_step(
@@ -1148,7 +1147,7 @@ def run_single_system_on_article(
             knn_bank.clear()
             del lora_opt, lora_params
     else:
-        raise ValueError(f"Bilinmeyen sistem: {sys_name}")
+        raise ValueError(f"Unknown system: {sys_name}")
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -1157,11 +1156,11 @@ def run_single_system_on_article(
 
 
 # ---------------------------------------------------------------------------
-# 8. Raporlama, Grafik (`results/wiki_ablation.png`) & Canlı Makale Röntgeni
+# 8. Reporting, Plotting (`results/wiki_ablation.png`) & Live Article X-Ray
 # ---------------------------------------------------------------------------
 
 def clean_uint8_ascii_word(word_u8: np.ndarray) -> str:
-    """uint8 dizisinden temiz yazdırılabilir ASCII kelime üretir."""
+    """Extracts a clean printable ASCII word from a uint8 byte array."""
     ascii_codes = [int(b) for b in word_u8 if 32 <= int(b) <= 126]
     return bytes(ascii_codes).decode("ascii", errors="ignore")
 
@@ -1178,12 +1177,12 @@ XRAY_STOPWORDS = {
 def top_gained_words_xray(
     article: WikiArticle,
     bpc_ref: np.ndarray,      # [N_chunks * chunk_len] static_large BPC
-    bpc_adapt: np.ndarray,    # [N_chunks * chunk_len] adaptif sistem BPC
+    bpc_adapt: np.ndarray,    # [N_chunks * chunk_len] adaptive system BPC
     top_n: int = 12,
 ) -> List[Tuple[str, int, bool, float, float, float]]:
     """
-    Makalede `static_large`'a kıyasla kelime bazında en yüksek toplam bit kazancı
-    sağlayan 12 anlamlı kelimeyi (uint8 temiz ASCII decode ile) döndürür.
+    Returns the top `top_n` content words (via clean uint8 ASCII decoding) with the
+    highest cumulative bit savings relative to `static_large` within the article.
     """
     n_pred = len(bpc_ref)
     eval_u8 = article.raw_bytes[: n_pred + 1]
@@ -1199,7 +1198,7 @@ def top_gained_words_xray(
         w_str = clean_uint8_ascii_word(eval_u8[s_idx:e_idx])
         if len(w_str) < 3 or w_str.lower() in XRAY_STOPWORDS:
             continue
-        # Byte indeks j (j >= 1), bpc dizisinde (j - 1) konumundaki hedef tahmindir
+        # Byte index j (j >= 1) corresponds to target prediction index (j - 1) in the BPC array
         t_start = s_idx - 1
         t_end = e_idx - 1
         ref_slice = bpc_ref[t_start:t_end]
@@ -1251,7 +1250,7 @@ def save_ablation_plot(
         "lora_bank":       {"color": "#7c3aed", "ls": "-",  "marker": "*", "lw": 2.6},
     }
 
-    # Sol Grafik: Chunk 1..12 BPC Eğrisi
+    # Left Panel: Chunk 1..12 BPC Trajectory
     xs = np.arange(1, max_plot_chunks + 1)
     for sys_name in SYSTEM_NAMES:
         ys = chunk_curves[sys_name][:max_plot_chunks]
@@ -1267,24 +1266,24 @@ def save_ablation_plot(
             markersize=5.5,
         )
 
-    ax1.set_title("Makale İçi Dilim İlerledikçe BPC Eğrisi (Chunk 1..12)", fontsize=12, fontweight="bold")
-    ax1.set_xlabel("Makale İçi Dilim (Chunk İndeksi)", fontsize=10.5)
-    ax1.set_ylabel("Bit / Karakter (BPC - Düşük Daha İyi)", fontsize=10.5)
+    ax1.set_title("Intra-Article BPC Trajectory Across Chunks (Chunks 1..12)", fontsize=12, fontweight="bold")
+    ax1.set_xlabel("Intra-Article Chunk Index", fontsize=10.5)
+    ax1.set_ylabel("Bits per Character (BPC — Lower is Better)", fontsize=10.5)
     ax1.set_xticks(xs)
     ax1.grid(True, linestyle=":", alpha=0.6)
     ax1.legend(fontsize=8.5, loc="best", framealpha=0.92)
 
-    # Sağ Grafik: Sıradan Dil vs Yeni Gerçekler (OOV) Bar Grafiği
+    # Right Panel: Ordinary Language vs Novel Facts (OOV) Bar Chart
     x_pos = np.arange(len(SYSTEM_NAMES))
     width = 0.37
     ord_vals = [ord_bpcs[s] for s in SYSTEM_NAMES]
     oov_vals = [oov_bpcs[s] for s in SYSTEM_NAMES]
 
-    bars1 = ax2.bar(x_pos - width / 2, ord_vals, width, label="Sıradan Dil BPC", color="#3b82f6", alpha=0.9)
-    bars2 = ax2.bar(x_pos + width / 2, oov_vals, width, label="Yeni Gerçekler (OOV) BPC", color="#ef4444", alpha=0.9)
+    bars1 = ax2.bar(x_pos - width / 2, ord_vals, width, label="Ordinary Language BPC", color="#3b82f6", alpha=0.9)
+    bars2 = ax2.bar(x_pos + width / 2, oov_vals, width, label="Novel Facts (OOV) BPC", color="#ef4444", alpha=0.9)
 
-    ax2.set_title("Sıradan Dil vs Yeni Gerçekler (OOV) BPC Kıyaslaması", fontsize=12, fontweight="bold")
-    ax2.set_ylabel("Bit / Karakter (BPC - Düşük Daha İyi)", fontsize=10.5)
+    ax2.set_title("Ordinary Language vs Novel Facts (OOV) BPC Comparison", fontsize=12, fontweight="bold")
+    ax2.set_ylabel("Bits per Character (BPC — Lower is Better)", fontsize=10.5)
     ax2.set_xticks(x_pos)
     ax2.set_xticklabels(SYSTEM_NAMES, rotation=24, ha="right", fontsize=9)
     ax2.grid(True, axis="y", linestyle=":", alpha=0.6)
@@ -1304,7 +1303,7 @@ def save_ablation_plot(
             )
 
     fig.suptitle(
-        "WikiText-2 Raw: Küçük Donmuş Çekirdek (850K) Geçici Adaptasyon vs 5.7x Statik Transformer (4.85M)",
+        "WikiText-2 Raw: Small Frozen Core (850K) Ephemeral Adaptation vs 5.7x Static Transformer (4.85M)",
         fontsize=13,
         fontweight="bold",
         y=0.99,
@@ -1315,22 +1314,22 @@ def save_ablation_plot(
 
 
 # ---------------------------------------------------------------------------
-# 9. Ana Akış & CLI
+# 9. Main Pipeline & CLI
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="WikiText-2 Raw Küçük Donmuş Çekirdek & Geçici Adaptasyon GPU Benchmark'ı"
+        description="WikiText-2 Raw Small Frozen Core & Ephemeral Adaptation GPU Benchmark"
     )
-    parser.add_argument("--steps", type=int, default=3500, help="Temel model eğitim adımı")
-    parser.add_argument("--batch_size", type=int, default=64, help="Temel eğitim batch boyutu")
-    parser.add_argument("--chunk_len", type=int, default=256, help="Makale dilim uzunluğu (byte)")
-    parser.add_argument("--test_articles", type=int, default=30, help="Test edilecek uzun makale sayısı")
-    parser.add_argument("--rank", type=int, default=8, help="Eriyen LoRA rank değeri")
-    parser.add_argument("--kwta_dim", type=int, default=1024, help="k-WTA genişletme boyutu")
-    parser.add_argument("--kwta_k", type=int, default=32, help="k-WTA aktif kazanan sayısı")
-    parser.add_argument("--eval_only", action="store_true", help="Eğitimi atla, checkpoint yükleyip değerlendir")
-    parser.add_argument("--seed", type=int, default=42, help="Rastgelelik tohumu")
+    parser.add_argument("--steps", type=int, default=3500, help="Base model pretraining steps")
+    parser.add_argument("--batch_size", type=int, default=64, help="Base pretraining batch size")
+    parser.add_argument("--chunk_len", type=int, default=256, help="Article chunk length (bytes)")
+    parser.add_argument("--test_articles", type=int, default=30, help="Number of long test articles to evaluate")
+    parser.add_argument("--rank", type=int, default=8, help="Ephemeral LoRA rank")
+    parser.add_argument("--kwta_dim", type=int, default=1024, help="k-WTA expansion dimension")
+    parser.add_argument("--kwta_k", type=int, default=32, help="k-WTA active winners count")
+    parser.add_argument("--eval_only", action="store_true", help="Skip pretraining; load checkpoints and evaluate")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     return parser.parse_args()
 
 
@@ -1345,11 +1344,11 @@ def main() -> None:
 
     device, amp_dtype, use_amp, hw_desc = detect_device_and_amp()
     print("=" * 94)
-    print(" WIKI EPHEMERAL BENCHMARK — Küçük Donmuş Çekirdek vs 5.7x Büyük Statik Transformer")
+    print(" WIKI EPHEMERAL BENCHMARK — Small Frozen Core vs 5.7x Larger Static Transformer")
     print("=" * 94)
-    print(f"Donanım       : {hw_desc}")
+    print(f"Hardware      : {hw_desc}")
     print(
-        f"Konfigürasyon : steps={args.steps}, batch_size={args.batch_size}, chunk_len={args.chunk_len}, "
+        f"Configuration : steps={args.steps}, batch_size={args.batch_size}, chunk_len={args.chunk_len}, "
         f"test_articles={args.test_articles}, rank={args.rank}, kwta={args.kwta_dim}/{args.kwta_k}, "
         f"eval_only={args.eval_only}"
     )
@@ -1360,7 +1359,7 @@ def main() -> None:
     small_ckpt = ckpt_dir / "small_core.pt"
     large_ckpt = ckpt_dir / "static_large.pt"
 
-    # 1. Veri setini yükle ve makalelere böl
+    # 1. Load dataset and split into articles
     t_data = time.perf_counter()
     raw_splits = load_wikitext2_raw_lines(root_dir / "data_cache")
     train_raw_arts = split_lines_into_articles(raw_splits["train"])
@@ -1372,17 +1371,17 @@ def main() -> None:
     val_arts = annotate_articles(val_raw_arts, seen_words)
     test_arts = annotate_articles(test_raw_arts, seen_words)
 
-    # Sızıntısızlık doğrulaması (başlık kesişimi kontrolü)
+    # Leak-free verification (title overlap check)
     train_titles = {a.title for a in train_arts}
     test_titles = {a.title for a in test_arts}
     overlap_titles = train_titles.intersection(test_titles)
     print(
-        f"Veri Seti     : Train={len(train_arts)} makale | Val={len(val_arts)} makale | "
-        f"Test={len(test_arts)} makale | seen_words(>={3})={len(seen_words):,} "
-        f"| Başlık Kesişimi={len(overlap_titles)} ({time.perf_counter() - t_data:.1f}s)"
+        f"Dataset       : Train={len(train_arts)} articles | Val={len(val_arts)} articles | "
+        f"Test={len(test_arts)} articles | seen_words(>={3})={len(seen_words):,} "
+        f"| Title Overlap={len(overlap_titles)} ({time.perf_counter() - t_data:.1f}s)"
     )
 
-    # 2. Modelleri oluştur (GPT-2 başlatması)
+    # 2. Instantiate models (GPT-2 initialization)
     small_core = ByteWikiLM(
         d_model=128, n_layer=4, n_head=4, max_seq_len=args.chunk_len, vocab_size=256, dropout=0.1
     ).to(device)
@@ -1393,17 +1392,17 @@ def main() -> None:
     n_small = count_parameters(small_core)
     n_large = count_parameters(static_large)
     print(
-        f"Modeller      : small_core={n_small:,} param (~{n_small/1e3:.0f}K) | "
-        f"static_large={n_large:,} param (~{n_large/1e6:.2f}M, {n_large / n_small:.2f}x büyük)"
+        f"Models        : small_core={n_small:,} params (~{n_small/1e3:.0f}K) | "
+        f"static_large={n_large:,} params (~{n_large/1e6:.2f}M, {n_large / n_small:.2f}x larger)"
     )
 
-    # 3. Eğitim veya Checkpoint Yükleme
+    # 3. Pretraining or Checkpoint Loading
     if args.eval_only:
         if not small_ckpt.exists() or not large_ckpt.exists():
             raise FileNotFoundError(
-                f"--eval_only verildi ancak checkpoint bulunamadı: {small_ckpt} / {large_ckpt}"
+                f"--eval_only specified, but checkpoint not found: {small_ckpt} / {large_ckpt}"
             )
-        print("\n[--eval_only] Temel model ağırlıkları checkpoint'lerden yükleniyor...")
+        print("\n[--eval_only] Loading base model weights from checkpoints...")
         sc_data = torch.load(small_ckpt, map_location=device, weights_only=True)
         sl_data = torch.load(large_ckpt, map_location=device, weights_only=True)
         small_core.load_state_dict(sc_data["model_state_dict"])
@@ -1440,7 +1439,7 @@ def main() -> None:
             ckpt_path=large_ckpt,
         )
 
-    # 4. Donmuş çekirdek ağırlık parmak izi (Sıfır Kayma Garantisi için referans)
+    # 4. Frozen core weight fingerprint (reference for Zero-Drift Guarantee)
     freeze_model(small_core)
     freeze_model(static_large)
     frozen_fingerprint = snapshot_model_state(small_core)
@@ -1460,7 +1459,7 @@ def main() -> None:
     )
     knn_bank = FrozenKeyKNNBank(device=device, topk=16, knn_temp=28.0, gate_sharpness=28.0)
 
-    # GPU ısındırma (adil ms/makale ölçümü için)
+    # GPU warmup (for fair ms/article timing)
     with torch.no_grad():
         dummy_x = torch.zeros((1, args.chunk_len), device=device, dtype=torch.long)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -1469,7 +1468,7 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.synchronize()
 
-    # 5. Validation Kalibrasyonu (Test'e dokunmadan)
+    # 5. Validation Calibration (without touching Test)
     hp = calibrate_on_validation(
         small_core=small_core,
         kwta_circuit=kwta_circuit,
@@ -1483,15 +1482,15 @@ def main() -> None:
     )
 
     val_drift = compute_max_weight_drift(small_core, frozen_fingerprint)
-    assert val_drift == 0.0, f"Validation kalibrasyonu sonrası ağırlık kayması tespit edildi: {val_drift}"
+    assert val_drift == 0.0, f"Weight drift detected after validation calibration: {val_drift}"
 
-    # 6. 7-Yollu Sızıntısız Test Benchmark'ı
+    # 6. 7-Way Leak-Free Test Benchmark
     min_req_bytes = 2 * args.chunk_len + 1
     eligible_test = [a for a in test_arts if len(a.raw_bytes) >= min_req_bytes]
     selected_test = sorted(eligible_test, key=lambda a: len(a.raw_bytes), reverse=True)[: args.test_articles]
 
     print(
-        f"\n=== 7-Yollu Test Ablasyonu ({len(selected_test)} uzun görülmemiş makale, "
+        f"\n=== 7-Way Test Ablation ({len(selected_test)} long unseen articles, "
         f"min={len(selected_test[-1].raw_bytes):,}B, max={len(selected_test[0].raw_bytes):,}B) ==="
     )
 
@@ -1555,7 +1554,7 @@ def main() -> None:
             sys_chunk_sum[sys_name][:n_c] += chunk_means
             sys_chunk_cnt[sys_name][:n_c] += 1
 
-        # Makale galibi (7 sistem içinde en düşük BPC)
+        # Article winner (lowest BPC among all 7 systems)
         winner = min(SYSTEM_NAMES, key=lambda s: art_bpcs[s])
         sys_wins_all7[winner] += 1
         for s in SYSTEM_NAMES:
@@ -1572,16 +1571,16 @@ def main() -> None:
 
         if (art_idx + 1) % max(1, len(selected_test) // 6) == 0 or (art_idx + 1) == len(selected_test):
             print(
-                f"  Makale {art_idx + 1:2d}/{len(selected_test)} [{art.title[:34]:<34}] | "
+                f"  Article {art_idx + 1:2d}/{len(selected_test)} [{art.title[:34]:<34}] | "
                 f"small={art_bpcs['small_frozen']:.3f} | large={art_bpcs['static_large']:.3f} | "
                 f"0bp_kwta_bank={art_bpcs['delta_kwta_bank']:.3f} | lora_bank={art_bpcs['lora_bank']:.3f}"
             )
 
-    # 7. Sıfır Kayma Garantisi Doğrulaması
+    # 7. Zero-Drift Guarantee Verification
     max_weight_drift = compute_max_weight_drift(small_core, frozen_fingerprint)
-    assert max_weight_drift == 0.0, f"HATA: small_core ağırlıklarında kayma oluştu: {max_weight_drift}"
+    assert max_weight_drift == 0.0, f"ERROR: weight drift detected in small_core: {max_weight_drift}"
 
-    # 8. Özet Metrikleri Derle & Konsol Tablosu Yazdır
+    # 8. Compile Summary Metrics & Print Console Table
     overall_bpc = {s: sys_total_bpc_sum[s] / max(1, sys_total_toks[s]) for s in SYSTEM_NAMES}
     ord_bpc = {s: sys_ord_bpc_sum[s] / max(1, sys_ord_toks[s]) for s in SYSTEM_NAMES}
     oov_bpc = {s: sys_oov_bpc_sum[s] / max(1, sys_oov_toks[s]) for s in SYSTEM_NAMES}
@@ -1592,12 +1591,12 @@ def main() -> None:
     }
 
     print("\n" + "=" * 112)
-    print(" NİHAİ 7-YOLLU WIKITEXT-2 RAW BENCHMARK TABLOSU (Sıkı Nedensellik, 0 Gelecek Sızıntısı)")
+    print(" FINAL 7-WAY WIKITEXT-2 RAW BENCHMARK TABLE (Strict Causality, 0 Future Leakage)")
     print("=" * 112)
     header = (
-        f"{'Sistem':<18} | {'Genel BPC':>9} | {'Sıradan BPC':>11} | "
-        f"{'Yeni(OOV) BPC':>13} | {'Hız (ms/mak)':>12} | "
-        f"{'1.lik (7-Yol)':>13} | {'>StaticLarge':>12}"
+        f"{'System':<18} | {'Total BPC':>9} | {'Ord. BPC':>11} | "
+        f"{'Novel(OOV)BPC':>13} | {'Time(ms/art)':>12} | "
+        f"{'Wins (7-Way)':>13} | {'>StaticLarge':>12}"
     )
     print(header)
     print("-" * 112)
@@ -1611,13 +1610,13 @@ def main() -> None:
     print("-" * 112)
     oov_ratio = 100.0 * sys_oov_toks["small_frozen"] / max(1, sys_total_toks["small_frozen"])
     print(
-        f"Toplam Değerlendirilen Hedef Byte: {sys_total_toks['small_frozen']:,} "
-        f"(Yeni Gerçekler / OOV Oranı: %{oov_ratio:.2f}) | "
-        f"Erime Kayması = {max_weight_drift:.6f}"
+        f"Total Evaluated Target Bytes: {sys_total_toks['small_frozen']:,} "
+        f"(Novel Facts / OOV Ratio: {oov_ratio:.2f}%) | "
+        f"Frozen Core Weight Drift = {max_weight_drift:.6f}"
     )
     print("=" * 112)
 
-    # 9. Grafik Kaydı (`results/wiki_ablation.png`)
+    # 9. Save Ablation Plot (`results/wiki_ablation.png`)
     plot_path = results_dir / "wiki_ablation.png"
     save_ablation_plot(
         out_path=plot_path,
@@ -1626,9 +1625,9 @@ def main() -> None:
         oov_bpcs=oov_bpc,
         max_plot_chunks=max_plot_chunks,
     )
-    print(f"\n[Grafik Kaydedildi] -> {plot_path}")
+    print(f"\n[Plot Saved] -> {plot_path}")
 
-    # 10. Canlı Makale Röntgeni
+    # 10. Live Article X-Ray
     best_rec = max(
         per_article_records,
         key=lambda r: r["bpcs"]["static_large"] - 0.5 * (r["bpcs"]["delta_kwta_bank"] + r["bpcs"]["lora_bank"]),
@@ -1637,9 +1636,9 @@ def main() -> None:
     bpcs_x = best_rec["bpcs"]
 
     print("\n" + "=" * 100)
-    print(f" CANLI MAKALE RÖNTGENİ: = {xray_art.title} = ({len(xray_art.raw_bytes):,} byte)")
+    print(f" LIVE ARTICLE X-RAY: = {xray_art.title} = ({len(xray_art.raw_bytes):,} bytes)")
     print(
-        f" Makale BPC -> static_large: {bpcs_x['static_large']:.4f} | "
+        f" Article BPC -> static_large: {bpcs_x['static_large']:.4f} | "
         f"small_frozen: {bpcs_x['small_frozen']:.4f} | "
         f"delta_kwta_bank (0-BP): {bpcs_x['delta_kwta_bank']:.4f} "
         f"({bpcs_x['delta_kwta_bank'] - bpcs_x['static_large']:+.4f}) | "
@@ -1649,8 +1648,8 @@ def main() -> None:
     print("=" * 100)
 
     for label, flat_key in [
-        ("delta_kwta_bank (0-Backprop k-WTA + Dış Hafıza)", "flat_delta_kwta_bank"),
-        ("lora_bank (Backprop Eriyen LoRA + Dış Hafıza)", "flat_lora_bank"),
+        ("delta_kwta_bank (0-Backprop k-WTA + External Memory)", "flat_delta_kwta_bank"),
+        ("lora_bank (Backprop Ephemeral LoRA + External Memory)", "flat_lora_bank"),
     ]:
         top12 = top_gained_words_xray(
             article=xray_art,
@@ -1658,17 +1657,17 @@ def main() -> None:
             bpc_adapt=best_rec[flat_key],
             top_n=12,
         )
-        print(f"\n  [{label} vs static_large — En Yüksek Kazançlı 12 Kelime]")
+        print(f"\n  [{label} vs static_large — Top 12 Words by Total Bit Gain]")
         print(
-            f"  {'#':>2} | {'Kelime (ASCII)':<22} | {'Geçiş':>5} | {'Tip':<5} | "
-            f"{'StaticLarge BPC':>15} | {'Adaptif BPC':>11} | {'Toplam Kazanç (bit)':>19}"
+            f"  {'#':>2} | {'Word (ASCII)':<22} | {'Count':>5} | {'Type':<5} | "
+            f"{'StaticLarge BPC':>15} | {'Adaptive BPC':>12} | {'Total Gain (bits)':>19}"
         )
         print("  " + "-" * 94)
         for rank_i, (w_str, cnt, is_oov, ref_b, adp_b, gain_bits) in enumerate(top12, start=1):
-            tag = "OOV" if is_oov else "Sık"
+            tag = "OOV" if is_oov else "Freq"
             print(
                 f"  {rank_i:>2} | {w_str[:22]:<22} | {cnt:>5d} | {tag:<5} | "
-                f"{ref_b:>15.3f} | {adp_b:>11.3f} | {gain_bits:>+19.2f}"
+                f"{ref_b:>15.3f} | {adp_b:>12.3f} | {gain_bits:>+19.2f}"
             )
 
 

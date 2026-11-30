@@ -2,27 +2,27 @@
 """
 llm_rag_vs_ephemeral_bench.py
 =============================
-Standart RAG (BM25 / TF-IDF) vs 0-Backprop Ephemeral v3.1 Kafa Kafaya İzolasyon
-ve Entropi-Kapılı Tam-KV Mantık Düzeltmesi Benchmark'ı (`Qwen3-1.7B` vs `Qwen3-4B`).
+Standard RAG (BM25 / TF-IDF) vs. 0-Backprop Ephemeral v3.1 Head-to-Head Isolation
+and Entropy-Gated Full-KV Logic Fix Benchmark (`Qwen3-1.7B` vs. `Qwen3-4B`).
 
-Bu deney üç kritik mühendislik sorusunu tam izolasyonla yanıtlar:
-1. Sınırlı-KV'de Standart RAG vs Ephemeral v3.1 İzolasyonu:
-   Aynı `kv_budget = 384` token bütçesi altında:
-   - `1.7B Statik (Sadece Son 384 Token)`
-   - `1.7B + Standart BM25 RAG` (Klasik sözcüksel parça getirme, statik üretim)
-   - `4B + Standart BM25 RAG`   (2.3x büyük model + klasik BM25 RAG, statik üretim)
-   - `1.7B + Ephem Geri-Çağırma (Logit Kapalı)` (2-adımlı donmuş-anahtarlı anlamsal köprü
-     geri-çağırma, statik üretim — geri-çağırma katkısını izole eder)
-   - `1.7B + Tam Ephemeral v3.1 (0-BP)` (Birebir aynı geri-çağrılan bağlam + Entropi/Gini
-     kapılı `ActiveVocabKWTA` + `Token-LCS` logit füzyonu — saf logit katkısını izole eder!)
-2. Entropi & Gini Kapılı Tam-KV Düzeltmesi (`v3.1`):
-   - `_apply_kwta_logits` ve `Token-LCS` yalnızca çekirdek model yüksek entropili (kararsız)
-     bir varlık/kod/sayı dilimindeyken ve doküman devamı tekil (`Gini < 0.25`) olduğunda devreye
-     girer; düşük entropili mantıksal çıkarım adımlarına ASLA müdahale etmez (`Tam-KV Mantık`
-     düşüşünü tamamen ortadan kaldırır).
-3. Sıfır-Klon Hızlı Softmax & Seyrek Gini Optimizasyonu (`v3.1 Hızlandırması`):
-   - `[T, 151936]` klonlamalarını kaldırıp aktif-sütun log-sum-exp özdeşliği kullanarak
-     `1.7B + Ephemeral v3.1` hızını `Qwen3-4B`'nin (`~580 ms`) net altına (`~400-440 ms`) indirir!
+This benchmark answers three critical engineering questions under strict isolation:
+1. Standard RAG vs. Ephemeral v3.1 Isolation in Bounded-KV:
+   Under an identical `kv_budget = 384` token budget:
+   - `1.7B Static (Last 384 Tokens Only)`
+   - `1.7B + Standard BM25 RAG` (Classical lexical chunk retrieval, static decoding)
+   - `4B + Standard BM25 RAG`   (2.3x larger model + classical BM25 RAG, static decoding)
+   - `1.7B + Ephem Retrieval (Logit Off)` (2-hop frozen-key semantic bridge retrieval,
+     static decoding — isolates the retrieval contribution)
+   - `1.7B + Full Ephemeral v3.1 (0-BP)` (Exact same retrieved context + Entropy/Gini-gated
+     `ActiveVocabKWTA` + `Token-LCS` logit fusion — isolates the pure logit contribution!)
+2. Entropy & Gini-Gated Full-KV Fix (`v3.1`):
+   - `_apply_kwta_logits` and `Token-LCS` activate only when the backbone model is in a
+     high-entropy (uncertain) entity/code/number span and the document continuation is
+     unambiguous (`Gini < 0.25`); they NEVER interfere with low-entropy logical reasoning
+     steps (completely eliminating the `Full-KV Logic` regression).
+3. Zero-Clone Fast Softmax & Sparse Gini Optimization (`v3.1 Speedup`):
+   - Eliminates `[T, 151936]` clones via an active-column log-sum-exp identity, reducing
+     `1.7B + Ephemeral v3.1` latency (`~400-440 ms`) strictly below `Qwen3-4B` (`~580 ms`)!
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 
 # ---------------------------------------------------------------------------
-# 1. Klasik Standart BM25 RAG Motoru (Adil Referans Baseline)
+# 1. Classical Standard BM25 RAG Engine (Fair Reference Baseline)
 # ---------------------------------------------------------------------------
 
 BM25_WORD_RE = re.compile(r"[a-z0-9]+")
@@ -92,7 +92,7 @@ BM25_STOPWORDS = {
 
 class StandardBM25ChunkRetriever:
     """
-    Standart Okapi BM25 (`k1=1.5, b=0.75`) parça geri-çağırıcı (klasik sözcüksel RAG).
+    Standard Okapi BM25 (`k1=1.5, b=0.75`) chunk retriever (classical lexical RAG).
     """
 
     def __init__(self, k1: float = 1.5, b: float = 0.75):
@@ -156,7 +156,7 @@ class StandardBM25ChunkRetriever:
 
 
 # ---------------------------------------------------------------------------
-# 2. Hızlandırılmış & Entropi/Gini Kapılı Ephemeral Engine v3.1 (0-Backprop)
+# 2. Accelerated & Entropy/Gini-Gated Ephemeral Engine v3.1 (0-Backprop)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -170,20 +170,20 @@ class EphemeralV31Config:
     py_alpha_aggr: float = 1.25
     recency_half_life: float = 2500.0
     bma_eta: float = 0.28
-    # v3.1 Entropi & Gini Kapı Eşikleri (Tam-KV Mantık Koruyucu!)
-    decode_min_entropy_bits: float = 0.75   # Model eminse (H < 0.75 bit) logitlere ASLA dokunma!
-    decode_max_gini: float = 0.22           # Dokümanda birden fazla dal varsa (Gini >= 0.22) kopyalama yapma!
+    # v3.1 Entropy & Gini Gate Thresholds (Full-KV Logic Guard!)
+    decode_min_entropy_bits: float = 0.75   # If backbone is confident (H < 0.75 bits), NEVER touch logits!
+    decode_max_gini: float = 0.22           # If multiple continuation branches exist (Gini >= 0.22), skip copy fusion!
 
 
 class TokenEphemeralEngineV31:
     """
     0-Backprop Ephemeral Engine v3.1:
-      - Sıfır `[B, 151936]` klonlama ile O(M_act) analitik aktif-sözlük k-WTA güncellemesi.
-      - Sıfır `[T, 151936]` yoğun ara matris ile seyrek (`O(H)`) Gini & Pitman-Yor güncellemesi.
-      - 2-Adımlı (2-Hop) Donmuş-Anahtarlı Anlamsal + Varlık Köprüsü Epizodik Geri-Çağırma
-        (sözcüksel örtüşmesi olmayan dolaylı sorularda bile köprü varlığı üzerinden 2. adımı bulur!).
-      - Entropi + Tekillik (`Gini < 0.22`) kapılı kod çözme: mantıksal dallanmalara müdahale etmez,
-        yalnızca tekil çok-parçalı teknik kod/isim/numara yazılışlarını kilitler!
+      - Exact O(M_act) analytical active-vocabulary k-WTA update with zero `[B, 151936]` cloning.
+      - Sparse (`O(H)`) Gini & Pitman-Yor update with zero `[T, 151936]` dense intermediate matrix.
+      - 2-Hop Frozen-Key Semantic + Entity-Bridge Episodic Retrieval
+        (recovers the 2nd hop via bridge entities even on indirect queries with zero lexical overlap!).
+      - Entropy + Uniqueness (`Gini < 0.22`) gated decoding: never interferes with logical branching,
+        locking in only unambiguous multi-piece technical codes, names, and numerals!
     """
 
     def __init__(
@@ -236,7 +236,7 @@ class TokenEphemeralEngineV31:
         )
         self._last_tail_experts: Optional[Tuple[torch.Tensor, float]] = None
 
-        # Epizodik pasajlar: (mean_sem_vec [d_model], token_vecs_sub [L_sub, d_model], span_tokens_cpu [L])
+        # Episodic spans: (mean_sem_vec [d_model], token_vecs_sub [L_sub, d_model], span_tokens_cpu [L])
         self.episodic_spans: List[Tuple[torch.Tensor, torch.Tensor, List[int]]] = []
 
     def clear(self) -> None:
@@ -260,7 +260,7 @@ class TokenEphemeralEngineV31:
 
     @torch.no_grad()
     def _register_active_tokens(self, y_blk: torch.Tensor) -> None:
-        # Hızlı: zaten kayıtlı olanları GPU'da filtrele, sadece gerçekten yeni olanlarda unique çağır
+        # Fast path: filter already-registered tokens on GPU; call unique only on genuinely new tokens
         unseen_mask = self.tok2act[y_blk] < 0
         if not torch.any(unseen_mask):
             return
@@ -288,7 +288,7 @@ class TokenEphemeralEngineV31:
         delta_act = self.b_act[:m_act].unsqueeze(0) + (st_blk @ self.W_sp[:, :m_act].float())  # [T, m_act]
 
         if entropy_gate:
-            # Yalnızca çekirdek model yüksek entropideyken (kararsız kod/varlık adımı) hızlı ağırlığı aç!
+            # Activate fast weights only when the backbone is in a high-entropy (uncertain code/entity) step!
             p_raw = F.softmax(logits_blk.float(), dim=-1).clamp_min(1e-12)
             h_bits = -(p_raw * torch.log2(p_raw)).sum(dim=-1, keepdim=True)  # [T, 1]
             gate = torch.sigmoid(3.0 * (h_bits - 1.35)) * (h_bits > self.cfg.decode_min_entropy_bits).float()
@@ -309,8 +309,8 @@ class TokenEphemeralEngineV31:
         step_decay: float,
     ) -> None:
         """
-        Sıfır `[B, 151936]` klonlama ile O(M_act) kesin 151,936-sözlüklü Softmax Delta kuralı!
-        İnaktif sütunların üstel toplamı `S_inact` sabit olduğundan yalnızca `M_act` sütun güncellenir.
+        O(M_act) exact 151,936-vocabulary Softmax Delta rule with zero `[B, 151936]` cloning!
+        Since the inactive-column exponential sum `S_inact` stays constant, only `M_act` columns are updated.
         """
         self._register_active_tokens(y_blk)
         m_act = self.active_ids.numel()
@@ -322,7 +322,7 @@ class TokenEphemeralEngineV31:
         if not torch.any(valid):
             return
 
-        # 1 kez tam log-sum-exp özeti çıkar (klonlama YOK!)
+        # Compute full log-sum-exp summary once (ZERO cloning!)
         lf_f = lf_blk.float()
         m0 = lf_f.max(dim=-1, keepdim=True).values                      # [B, 1]
         s_total0 = torch.exp(lf_f - m0).sum(dim=-1, keepdim=True)       # [B, 1]
@@ -339,11 +339,11 @@ class TokenEphemeralEngineV31:
 
         for p_idx in range(2):
             d_fac = step_decay if p_idx == 0 else 1.0
-            z_act = z_act0 + b_sub.unsqueeze(0) + (st_blk @ w_sub)      # [B, m_act] — SADECE m_act sütun!
+            z_act = z_act0 + b_sub.unsqueeze(0) + (st_blk @ w_sub)      # [B, m_act] — ONLY m_act columns!
             m_new = torch.maximum(m0, z_act.max(dim=-1, keepdim=True).values)
             exp_act = torch.exp(z_act - m_new)
             denom = s_inact * torch.exp(m0 - m_new) + exp_act.sum(dim=-1, keepdim=True)
-            p_act = exp_act / denom.clamp_min(1e-12)                    # %100 kesin 151,936-yollu softmax!
+            p_act = exp_act / denom.clamp_min(1e-12)                    # 100% exact 151,936-way softmax!
 
             err_act = y_oh_act - p_act
             w_sub = d_fac * w_sub + self.cfg.lr_sp * (s_eff.T @ err_act)
@@ -442,7 +442,7 @@ class TokenEphemeralEngineV31:
     def _ultra_sparse_py_posterior(
         self,
         p_prior: torch.Tensor,     # [T, V]
-        h_prior_bits: torch.Tensor,# [T, 1] önceden hesaplanmış entropi!
+        h_prior_bits: torch.Tensor,# [T, 1] precomputed entropy!
         hit_rows: torch.Tensor,    # [H]
         hit_vals: torch.Tensor,    # [H]
         hit_weights: torch.Tensor, # [H]
@@ -450,8 +450,8 @@ class TokenEphemeralEngineV31:
         beta_div: float,
     ) -> torch.Tensor:
         """
-        Sıfır `[T_hit, 151936]` ara tensör tahsisiyle seyrek Gini & Pitman-Yor güncellemesi!
-        `(hit_rows * V + hit_vals)` tekil anahtarları üzerinde O(H) zamanda Gini hesaplar.
+        Sparse Gini & Pitman-Yor update with zero `[T_hit, 151936]` intermediate tensor allocation!
+        Computes Gini in O(H) time over unique `(hit_rows * V + hit_vals)` keys.
         """
         if hit_rows.numel() == 0:
             return p_prior
@@ -463,7 +463,7 @@ class TokenEphemeralEngineV31:
         if float(n_tot.max().item()) <= 1e-8:
             return p_prior
 
-        # Sıfır `torch.unique` ve sıfır `[T, 151936]` tahsisiyle kesin kare-toplam özdeşliği:
+        # Exact sum-of-squares identity with zero `torch.unique` and zero `[T, 151936]` allocation:
         # sum_v (sum_{i in (r,v)} w_i)^2 == sum_{i: r_i=r} w_i * sum_{j: r_j=r, v_j=v_i} w_j
         if hit_rows.numel() <= 4096:
             same_rv = (hit_rows.unsqueeze(1) == hit_rows.unsqueeze(0)) & (
@@ -533,7 +533,7 @@ class TokenEphemeralEngineV31:
         s_c = torch.arange(0, n_cand, device=self.device).unsqueeze(0)
         causal_ok = s_c < g_q
 
-        # --- Uzman 1: Doğal R^2048 Anlamsal kNN ---
+        # --- Expert 1: Native R^2048 Semantic kNN ---
         if len(self.k_sem_chunks) > 0:
             if self._ks_cat is None:
                 self._ks_cat = torch.cat(self.k_sem_chunks, dim=0)
@@ -561,7 +561,7 @@ class TokenEphemeralEngineV31:
         )
         p_sem = (1.0 - lam_sem) * p_base + lam_sem * p_sem_knn
 
-        # --- Uzman 2 & 3: Seyrek O(H) Token-LCS Pitman-Yor ---
+        # --- Experts 2 & 3: Sparse O(H) Token-LCS Pitman-Yor ---
         if n_past > 0:
             assert self._k1_c_past is not None and self._w3_c_past is not None and self._k5_past is not None
             k1_cand = torch.cat([self._k1_c_past, k1_c_cur[:-1]], dim=0) if T > 1 else self._k1_c_past
@@ -681,7 +681,7 @@ class TokenEphemeralEngineV31:
                 if e_i - s_i >= 16:
                     sub_sem = k_sem_curr[s_i:e_i]
                     mean_vec = F.normalize(sub_sem.mean(dim=0), p=2, dim=-1, eps=1e-6)
-                    # İnce taneli max-sim (ColBERT benzeri) eşleşme için 4'er adımlı alt vektörler
+                    # Stride-4 sub-vectors for fine-grained MaxSim (ColBERT-style) late interaction
                     fine_vecs = sub_sem[::4].to(torch.float16)
                     self.episodic_spans.append((mean_vec, fine_vecs, x_curr[s_i:e_i].tolist()))
 
@@ -693,17 +693,17 @@ class TokenEphemeralEngineV31:
         top_m: int = 3,
     ) -> List[List[int]]:
         """
-        Donmuş-Anahtarlı 2-Adımlı (2-Hop Entity-Bridge) Epizodik Geri-Çağırma (0-Backprop!):
-        - Hop 1: İnce taneli MaxSim (`q_token_vecs @ span_fine_vecs.T`) + Nadir BPE IDF skoru ile
-          en güçlü birincil pasajı bulur (sözcüksel eşleşme olmasa bile `h_final` anlamsal eşanlamlılığı yakalar!).
-        - Hop 2: Hop-1 pasajındaki ayırt edici nadir varlık token'larını (köprü varlığı, örn.
-          `AlpenFlow GmbH` veya `Protocol-K9`) sorguya ekleyerek 2. adımı tamamlayan kural pasajını yakalar!
+        Frozen-Key 2-Hop Entity-Bridge Episodic Retrieval (0-Backprop!):
+        - Hop 1: Finds the strongest primary span via fine-grained MaxSim (`q_token_vecs @ span_fine_vecs.T`)
+          + Rare BPE IDF score (`h_final` captures semantic synonymy even with zero lexical overlap!).
+        - Hop 2: Augments the query with discriminative rare entity tokens from the Hop-1 span
+          (the bridge entity, e.g., `AlpenFlow GmbH` or `Protocol-K9`) to retrieve the 2nd-hop rule span!
         """
         if not self.episodic_spans:
             return []
         n_sp = len(self.episodic_spans)
 
-        # Doküman içi BPE DF tablosu
+        # Intra-document BPE DF table
         df_counts: Dict[int, int] = {}
         span_sets: List[set] = []
         for _, _, sp_toks in self.episodic_spans:
@@ -715,11 +715,11 @@ class TokenEphemeralEngineV31:
         q_norm = F.normalize(q_token_vecs.float(), p=2, dim=-1, eps=1e-6)  # [L_q, d]
         q_mean = F.normalize(q_norm.mean(dim=0), p=2, dim=-1, eps=1e-6)
 
-        # Hop 1 Skorları (Anlamsal MaxSim + MeanSim + Nadir Token IDF)
+        # Hop 1 Scores (Semantic MaxSim + MeanSim + Rare Token IDF)
         sem_scores = torch.zeros(n_sp, device=self.device, dtype=torch.float32)
         for i, (m_vec, f_vecs, _) in enumerate(self.episodic_spans):
             mean_s = float((m_vec @ q_mean).item())
-            # MaxSim: her soru token'ının pasajdaki en yakın noktayla kosinüs uyumu
+            # MaxSim: cosine alignment of each query token against its closest point in the span
             max_s = float((q_norm @ f_vecs.float().T).max(dim=-1).values.mean().item())
             sem_scores[i] = 0.45 * mean_s + 0.55 * max_s
 
@@ -746,7 +746,7 @@ class TokenEphemeralEngineV31:
 
         best_hop1_idx = int(torch.argmax(hop1_scores).item())
 
-        # Hop 2 Köprü Genişletmesi: Hop-1 pasajındaki nadir köprü varlıklarını (`df <= 3`) çıkar!
+        # Hop 2 Bridge Expansion: extract rare bridge entities (`df <= 3`) from the top Hop-1 span!
         bridge_tokens = {
             t for t in span_sets[best_hop1_idx]
             if 2 <= df_counts.get(t, 999) <= max(3, n_sp // 3)
@@ -760,7 +760,7 @@ class TokenEphemeralEngineV31:
             bridge_sem = (bridge_sem - bridge_sem.min()) / (bridge_sem.max() - bridge_sem.min() + 1e-6)
 
         final_scores = 0.55 * hop1_scores + 0.25 * bridge_lex + 0.20 * bridge_sem
-        # Hop-1 birincisini kesin koru
+        # Strictly preserve the top Hop-1 winner
         final_scores[best_hop1_idx] += 1.0
 
         k = min(top_m, n_sp)
@@ -778,12 +778,12 @@ class TokenEphemeralEngineV31:
         stop_ids: Tuple[int, ...] = (),
     ) -> torch.Tensor:
         """
-        v3.1 Entropi + Tekillik (Gini) Kapılı Kod Çözme:
-        1) `Reasoning:` aşamasında (`in_final_answer=False`) VEYA çekirdek model emin olduğunda
-           (`H(p_raw) < 0.75` bit) logitlere %0 müdahale eder -> Mantıksal çıkarım %100 korunur!
-        2) Model yüksek entropili bir çok-parçalı kod/isim/numara yazarken (`H >= 0.75` bit) ve
-           dokümandaki sonek devamı tekil/kesin (`Gini < 0.22`) olduğunda k-WTA + Token-LCS ile
-           tam karakter/rakam kilitlenmesi sağlar!
+        v3.1 Entropy + Uniqueness (Gini) Gated Decoding:
+        1) During the `Reasoning:` phase (`in_final_answer=False`) OR whenever the backbone is confident
+           (`H(p_raw) < 0.75` bits), applies 0% intervention to logits -> 100% of logical reasoning is preserved!
+        2) When emitting a high-entropy multi-piece code/name/numeral (`H >= 0.75` bits) whose suffix
+           continuation in the document is unambiguous (`Gini < 0.22`), locks onto exact characters/digits
+           via k-WTA + Token-LCS!
         """
         p_raw = F.softmax(raw_next_logits.float(), dim=-1)
         top_prob, top_tok = torch.max(p_raw[0], dim=-1)
@@ -793,11 +793,11 @@ class TokenEphemeralEngineV31:
         p_cl = p_raw.clamp_min(1e-12)
         h_bits = float(-(p_cl * torch.log2(p_cl)).sum(dim=-1).item())
 
-        # Düşük entropide (net mantık/aritmetik adımı) veya bitiş kararında ASLA müdahale etme!
+        # NEVER intervene on low-entropy steps (confident logic/arithmetic) or stop decisions!
         if h_bits < self.cfg.decode_min_entropy_bits or float(top_prob.item()) > 0.78:
             return p_raw
 
-        # Entropi kapılı k-WTA logit düzeltmesi (yalnızca Final Answer veya yüksek entropili kod içinde)
+        # Entropy-gated k-WTA logit refinement (only inside Final Answer on high-entropy code tokens)
         if in_final_answer:
             adp_logits = self._apply_kwta_logits(raw_next_logits, st_step, entropy_gate=True)
             p_base = F.softmax(adp_logits, dim=-1)
@@ -824,13 +824,13 @@ class TokenEphemeralEngineV31:
             valid3 = idx_m2 >= 2
             m3_sub = torch.zeros_like(valid3)
             m3_sub[valid3] = self.past_tokens[idx_m2[valid3] - 2] == t_last3
-            # Eğer 3-token tam eşleşme varsa önceliği 3-token eşleşmelere odakla (çeldirici kardeş kodları ayırır!)
+            # When exact 3-token matches exist, focus exclusively on 3-token matches (disambiguates sibling distractor codes!)
             if torch.any(m3_sub):
                 idx_m2 = idx_m2[m3_sub]
                 weights = torch.full((idx_m2.numel(),), 4.2, device=self.device, dtype=torch.float32)
 
         vals = v_cand[idx_m2]
-        # Tekillik (Gini) kontrolü (`torch.unique` olmadan hızlı matris çarpımı!):
+        # Uniqueness (Gini) check (fast matrix product without `torch.unique`!):
         same_v = (vals.unsqueeze(1) == vals.unsqueeze(0)).float()
         w_tot = weights.sum().clamp_min(1e-8)
         sum_sq_v = (weights * (same_v @ weights)).sum()
@@ -851,18 +851,18 @@ class TokenEphemeralEngineV31:
 
 
 # ---------------------------------------------------------------------------
-# 3. Zorlu 36-Soruluk "Standart RAG vs Ephemeral v3.1" Teşhis Veri Kümesi
+# 3. Challenging 36-Question "Standard RAG vs. Ephemeral v3.1" Diagnostic Suite
 # ---------------------------------------------------------------------------
 
 def build_hard_rag_vs_ephemeral_qa_suite() -> List[Dict[str, object]]:
     """
-    6 uzun teknik rapor (~1,400-1,650 token) x 6 soru = 36 zorlu soru:
-      - `hard_identifier` (12 soru): Yakın kardeş çeldiriciler içeren çok-tokenlı uzun kodlar/diziler
-        (hem geri-çağırmayı hem de üretim anında karakter/rakam kopyalama hassasiyetini ölçer!).
-      - `semantic_bridge` (8 soru): Soruda geçen genel tanım ile kural cümlesi arasında sözcüksel
-        örtüşme olmayan 2-adımlı (alias/vendor köprülü) sorular (klasik BM25 RAG'ın zayıf karnı!).
-      - `multihop_math`   (8 soru): Uzak bölümler arası 2-adımlı sayısal hesaplama.
-      - `multihop_logic`  (8 soru): Koşullu dallanma tabloları (`Tam-KV Mantık` regresyon kontrolü!).
+    6 long technical dossiers (~1,400-1,650 tokens) x 6 questions = 36 challenging questions:
+      - `hard_identifier` (12 questions): Multi-token long codes/identifiers paired with near-miss sibling distractors
+        (probes both retrieval recall and character/digit copy fidelity during generation!).
+      - `semantic_bridge` (8 questions): 2-hop alias/vendor-bridged questions with zero lexical overlap between the
+        high-level query description and the target rule sentence (the Achilles' heel of classical BM25 RAG!).
+      - `multihop_math`   (8 questions): 2-step numerical computation across distant sections.
+      - `multihop_logic`  (8 questions): Conditional branching tables (`Full-KV Logic` regression check!).
     """
     noise_1 = (
         " Auxiliary bus monitors verified nominal voltage regulation across all redundant power rails. "
@@ -1211,7 +1211,7 @@ def build_hard_rag_vs_ephemeral_qa_suite() -> List[Dict[str, object]]:
 
 
 # ---------------------------------------------------------------------------
-# 4. Değerlendirme Koşucuları (WikiText-2 PPL + İzole RAG vs Ephemeral QA)
+# 4. Evaluation Runners (WikiText-2 PPL + Isolated RAG vs. Ephemeral QA)
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -1226,11 +1226,11 @@ def eval_wiki_ppl_v31(
     device: torch.device = torch.device("cuda"),
 ) -> Dict[str, object]:
     """
-    WikiText-2 üzerinde 3 sistemi kafa kafaya ölçer:
-      - `static`:    Standart kayan pencere (`window=256, stride=128`)
-      - `bm25_rag`:  Her `128` tokenlık dilim öncesinde geçmiş dilimlerden en iyi BM25 pasajını
-                     (`128` token) bağlama ekleyen klasik metin-tabanlı RAG (`toplam 384` KV token!)
-      - `ephem_v31`: Ek KV token'ı EKLEMEDEN (`window=256`) sıfır-klon hızlı 0-BP Ephemeral v3.1!
+    Evaluates 3 systems head-to-head on WikiText-2:
+      - `static`:    Standard sliding window (`window=256, stride=128`)
+      - `bm25_rag`:  Classical text-based RAG prepending the top BM25 span (`128` tokens) from prior
+                     chunks ahead of each `128`-token stride (`384` total KV tokens!)
+      - `ephem_v31`: Zero-clone fast 0-BP Ephemeral v3.1 WITHOUT adding any extra KV tokens (`window=256`)!
     """
     hook = DualLayerHookCapture(model) if mode == "ephem_v31" else None
     bm25 = StandardBM25ChunkRetriever() if mode == "bm25_rag" else None
@@ -1270,7 +1270,7 @@ def eval_wiki_ppl_v31(
 
                 if mode == "bm25_rag" and win_s >= 64:
                     assert bm25 is not None
-                    # YALNIZCA `win_s` öncesindeki geçmiş token'ları indeksle (0 gelecek sızıntısı!)
+                    # Index ONLY past tokens strictly prior to `win_s` (0 future leakage!)
                     bm25.index_document_tokens(ids_np[:win_s].tolist(), tokenizer, span_len=128, stride=128)
                     q_txt = tokenizer.decode(ids_np[win_s:ps].tolist(), skip_special_tokens=True)
                     rec = bm25.retrieve_top_spans(q_txt, top_m=1)
@@ -1397,13 +1397,13 @@ def evaluate_isolated_qa_arm(
     kv_budget_tokens: int = 384,
 ) -> Dict[str, object]:
     """
-    İzole kollar (`arm`):
-      - `bounded_trunc_static`:       Son 384 token, statik üretim.
-      - `bounded_bm25_rag`:           Standart BM25 RAG (384 token bütçesi), statik üretim.
-      - `bounded_ephem_ret_only`:     Donmuş-anahtarlı 2-Hop Ephemeral Geri-Çağırma (384 token), statik üretim!
-      - `bounded_ephem_full_v31`:     Birebir aynı 2-Hop geri-çağırma + v3.1 Entropi/Gini Logit Füzyonu!
-      - `full_kv_static`:             Tam doküman KV-cache'te, statik üretim.
-      - `full_kv_ephem_v31`:          Tam doküman KV-cache'te + v3.1 Entropi/Gini Logit Füzyonu!
+    Isolated arms (`arm`):
+      - `bounded_trunc_static`:       Last 384 tokens, static decoding.
+      - `bounded_bm25_rag`:           Standard BM25 RAG (384-token budget), static decoding.
+      - `bounded_ephem_ret_only`:     Frozen-key 2-Hop Ephemeral Retrieval (384 tokens), static decoding!
+      - `bounded_ephem_full_v31`:     Identical 2-Hop retrieval + v3.1 Entropy/Gini Logit Fusion!
+      - `full_kv_static`:             Full document in KV cache, static decoding.
+      - `full_kv_ephem_v31`:          Full document in KV cache + v3.1 Entropy/Gini Logit Fusion!
     """
     needs_engine = arm in ("bounded_ephem_ret_only", "bounded_ephem_full_v31", "full_kv_ephem_v31")
     enable_logit = arm in ("bounded_ephem_full_v31", "full_kv_ephem_v31")
@@ -1430,7 +1430,7 @@ def evaluate_isolated_qa_arm(
 
             if arm == "bounded_bm25_rag":
                 assert bm25 is not None
-                # Erken + tüm doküman dilimlerini klasik BM25 ile indeksle
+                # Index early + full document spans with classical BM25
                 bm25.index_document_tokens(doc_ids, tokenizer, span_len=112, stride=56)
 
             if needs_engine:
@@ -1465,7 +1465,7 @@ def evaluate_isolated_qa_arm(
                     assert bm25 is not None
                     spans = bm25.retrieve_top_spans(q_str, top_m=3)
                     rec_txt = "\n---\n".join(tokenizer.decode(sp, skip_special_tokens=True) for sp in spans)
-                    # Birebir aynı `kv_budget_tokens` sınırı!
+                    # Strictly enforce the exact same `kv_budget_tokens` cap!
                     rec_ids = tokenizer(rec_txt, add_special_tokens=False)["input_ids"][: (kv_budget_tokens * 3) // 4]
                     rem = max(64, kv_budget_tokens - len(rec_ids))
                     ctx_str = (
@@ -1650,7 +1650,7 @@ def save_rag_vs_ephemeral_plot(
 
 
 # ---------------------------------------------------------------------------
-# 6. Ana Akış
+# 6. Main Pipeline
 # ---------------------------------------------------------------------------
 
 def main() -> None:
@@ -1660,7 +1660,7 @@ def main() -> None:
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(description="Standart BM25 RAG vs Ephemeral v3.1 İzolasyon Benchmark'ı")
+    parser = argparse.ArgumentParser(description="Standard BM25 RAG vs. Ephemeral v3.1 Isolation Benchmark")
     parser.add_argument("--small_model", type=str, default="Qwen/Qwen3-1.7B")
     parser.add_argument("--large_model", type=str, default="Qwen/Qwen3-4B")
     parser.add_argument("--wiki_articles", type=int, default=20)
@@ -1674,9 +1674,9 @@ def main() -> None:
     root_dir = Path(__file__).resolve().parent
 
     print("=" * 116)
-    print(" STANDART BM25 RAG vs 0-BACKPROP EPHEMERAL v3.1 KAFA KAFAYA İZOLASYON & TAM-KV MANTIK DÜZELTMESİ")
+    print(" STANDARD BM25 RAG vs. 0-BACKPROP EPHEMERAL v3.1 HEAD-TO-HEAD ISOLATION & FULL-KV LOGIC FIX")
     print("=" * 116)
-    print(f"Donanım     : {hw_str}")
+    print(f"Hardware    : {hw_str}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.small_model)
     raw_splits = load_wikitext2_raw_lines(root_dir / "data_cache")
@@ -1701,7 +1701,7 @@ def main() -> None:
     qa_res: Dict[str, Dict[str, object]] = {}
 
     # =========================================================================
-    # AŞAMA 1: Qwen3-1.7B Kolları (Statik, BM25 RAG, Ephem Geri-Çağırma, Tam Ephem v3.1)
+    # STAGE 1: Qwen3-1.7B Arms (Static, BM25 RAG, Ephem Retrieval-Only, Full Ephem v3.1)
     # =========================================================================
     small_llm = load_frozen_hf_llm(args.small_model, device, dtype)
     small_fp = fingerprint_large_model(small_llm)
@@ -1719,17 +1719,17 @@ def main() -> None:
         engine_v31.mu_final = hook_init.h_final[0].float().mean(dim=0, keepdim=True)
         hook_init.remove()
 
-    print("\n--- [WikiText-2 PPL: 1.7B Statik vs 1.7B BM25 RAG vs 1.7B Ephemeral v3.1] ---")
+    print("\n--- [WikiText-2 PPL: 1.7B Static vs. 1.7B BM25 RAG vs. 1.7B Ephemeral v3.1] ---")
     ppl_res["1.7B_Static"] = eval_wiki_ppl_v31(small_llm, articles_tok, tokenizer, mode="static", device=device)
     print(
-        f"  1.7B Statik      -> PPL: {ppl_res['1.7B_Static']['ppl']:.3f} | "
-        f"OOV PPL: {ppl_res['1.7B_Static']['oov_ppl']:.3f} | Hız: {ppl_res['1.7B_Static']['ms_per_art']:.1f} ms"
+        f"  1.7B Static      -> PPL: {ppl_res['1.7B_Static']['ppl']:.3f} | "
+        f"OOV PPL: {ppl_res['1.7B_Static']['oov_ppl']:.3f} | Latency: {ppl_res['1.7B_Static']['ms_per_art']:.1f} ms"
     )
 
     ppl_res["1.7B_BM25_RAG"] = eval_wiki_ppl_v31(small_llm, articles_tok, tokenizer, mode="bm25_rag", device=device)
     print(
         f"  1.7B + BM25 RAG  -> PPL: {ppl_res['1.7B_BM25_RAG']['ppl']:.3f} | "
-        f"OOV PPL: {ppl_res['1.7B_BM25_RAG']['oov_ppl']:.3f} | Hız: {ppl_res['1.7B_BM25_RAG']['ms_per_art']:.1f} ms"
+        f"OOV PPL: {ppl_res['1.7B_BM25_RAG']['oov_ppl']:.3f} | Latency: {ppl_res['1.7B_BM25_RAG']['ms_per_art']:.1f} ms"
     )
 
     ppl_res["1.7B_Ephem_v31"] = eval_wiki_ppl_v31(
@@ -1737,10 +1737,10 @@ def main() -> None:
     )
     print(
         f"  1.7B + Ephem v3.1-> PPL: {ppl_res['1.7B_Ephem_v31']['ppl']:.3f} | "
-        f"OOV PPL: {ppl_res['1.7B_Ephem_v31']['oov_ppl']:.3f} | Hız: {ppl_res['1.7B_Ephem_v31']['ms_per_art']:.1f} ms"
+        f"OOV PPL: {ppl_res['1.7B_Ephem_v31']['oov_ppl']:.3f} | Latency: {ppl_res['1.7B_Ephem_v31']['ms_per_art']:.1f} ms"
     )
 
-    print("\n--- [36-Soruluk QA İzolasyonu: Qwen3-1.7B Kolları] ---")
+    print("\n--- [36-Question QA Isolation: Qwen3-1.7B Arms] ---")
     for key_q, arm_q in [
         ("1.7B_Trunc", "bounded_trunc_static"),
         ("1.7B_BM25_RAG", "bounded_bm25_rag"),
@@ -1755,14 +1755,14 @@ def main() -> None:
         )
         rq = qa_res[key_q]
         print(
-            f"  {key_q:<22} -> EM: %{rq['em']:5.1f} | F1: %{rq['f1']:5.1f} | "
-            f"Kod: %{rq['id_em']:5.1f} | Köprü: %{rq['bridge_em']:5.1f} | "
-            f"Mat: %{rq['math_em']:5.1f} | Mantık: %{rq['logic_em']:5.1f}"
+            f"  {key_q:<22} -> EM: {rq['em']:5.1f}% | F1: {rq['f1']:5.1f}% | "
+            f"ID: {rq['id_em']:5.1f}% | Bridge: {rq['bridge_em']:5.1f}% | "
+            f"Math: {rq['math_em']:5.1f}% | Logic: {rq['logic_em']:5.1f}%"
         )
 
     small_drift = verify_zero_drift_large_model(small_llm, small_fp)
-    assert small_drift == 0.0, f"Ağırlık kayması tespit edildi: {small_drift}"
-    print(f"  [Sıfır Kayma Garantisi] Qwen3-1.7B Erime Kayması = {small_drift:.6f}")
+    assert small_drift == 0.0, f"Weight drift detected: {small_drift}"
+    print(f"  [Zero-Drift Guarantee] Qwen3-1.7B Post-Reset Drift = {small_drift:.6f}")
 
     del small_llm, engine_v31
     gc.collect()
@@ -1770,17 +1770,17 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     # =========================================================================
-    # AŞAMA 2: Qwen3-4B Referans Kolları (Statik, BM25 RAG, Tam-KV)
+    # STAGE 2: Qwen3-4B Reference Arms (Static, BM25 RAG, Full-KV)
     # =========================================================================
     large_llm = load_frozen_hf_llm(args.large_model, device, dtype)
 
     ppl_res["4B_Static"] = eval_wiki_ppl_v31(large_llm, articles_tok, tokenizer, mode="static", device=device)
     print(
-        f"  4B Statik        -> PPL: {ppl_res['4B_Static']['ppl']:.3f} | "
-        f"OOV PPL: {ppl_res['4B_Static']['oov_ppl']:.3f} | Hız: {ppl_res['4B_Static']['ms_per_art']:.1f} ms"
+        f"  4B Static        -> PPL: {ppl_res['4B_Static']['ppl']:.3f} | "
+        f"OOV PPL: {ppl_res['4B_Static']['oov_ppl']:.3f} | Latency: {ppl_res['4B_Static']['ms_per_art']:.1f} ms"
     )
 
-    print("\n--- [36-Soruluk QA İzolasyonu: Qwen3-4B Kolları] ---")
+    print("\n--- [36-Question QA Isolation: Qwen3-4B Arms] ---")
     for key_q, arm_q in [
         ("4B_Trunc", "bounded_trunc_static"),
         ("4B_BM25_RAG", "bounded_bm25_rag"),
@@ -1792,9 +1792,9 @@ def main() -> None:
         )
         rq = qa_res[key_q]
         print(
-            f"  {key_q:<22} -> EM: %{rq['em']:5.1f} | F1: %{rq['f1']:5.1f} | "
-            f"Kod: %{rq['id_em']:5.1f} | Köprü: %{rq['bridge_em']:5.1f} | "
-            f"Mat: %{rq['math_em']:5.1f} | Mantık: %{rq['logic_em']:5.1f}"
+            f"  {key_q:<22} -> EM: {rq['em']:5.1f}% | F1: {rq['f1']:5.1f}% | "
+            f"ID: {rq['id_em']:5.1f}% | Bridge: {rq['bridge_em']:5.1f}% | "
+            f"Math: {rq['math_em']:5.1f}% | Logic: {rq['logic_em']:5.1f}%"
         )
 
     del large_llm
@@ -1803,7 +1803,7 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     # =========================================================================
-    # NİHAİ İZOLASYON TABLOLARI
+    # FINAL ISOLATION TABLES
     # =========================================================================
     n_arts = len(ppl_res["1.7B_Static"]["per_art_nll"])  # type: ignore[arg-type]
     bm25_beats_4b = sum(
@@ -1817,18 +1817,18 @@ def main() -> None:
     )
 
     print("\n" + "=" * 120)
-    print(" TABLO 1 — WIKITEXT-2 TOKEN PERPLEXITY & HIZ: STANDART BM25 RAG vs LOGİT-DÜZEYİ EPHEMERAL v3.1 (0-BP)")
+    print(" TABLE 1 — WIKITEXT-2 TOKEN PERPLEXITY & LATENCY: STANDARD BM25 RAG vs. LOGIT-LEVEL EPHEMERAL v3.1 (0-BP)")
     print("=" * 120)
     print(
-        f"{'Sistem':<30} | {'KV Pencere':>10} | {'Genel PPL':>9} | {'OOV PPL':>9} | "
-        f"{'Hız (ms/mak)':>12} | {'>BM25 RAG':>10} | {'>Qwen3-4B':>10}"
+        f"{'System':<30} | {'KV Window':>10} | {'Overall':>9} | {'OOV PPL':>9} | "
+        f"{'Latency(ms)':>12} | {'>BM25 RAG':>10} | {'>Qwen3-4B':>10}"
     )
     print("-" * 120)
     rows_t1 = [
-        ("1.7B_Static", "Qwen3-1.7B Statik", "256 tok", "-", f"0/{n_arts}"),
-        ("1.7B_BM25_RAG", "Qwen3-1.7B + Standart BM25 RAG", "384 tok", "-", f"{bm25_beats_4b}/{n_arts}"),
+        ("1.7B_Static", "Qwen3-1.7B Static", "256 tok", "-", f"0/{n_arts}"),
+        ("1.7B_BM25_RAG", "Qwen3-1.7B + Standard BM25 RAG", "384 tok", "-", f"{bm25_beats_4b}/{n_arts}"),
         ("1.7B_Ephem_v31", "Qwen3-1.7B + Ephemeral v3.1", "256 tok", f"{ephem_beats_bm25}/{n_arts}", f"{ephem_beats_4b}/{n_arts}"),
-        ("4B_Static", "Qwen3-4B Statik (Referans)", "256 tok", "-", "-"),
+        ("4B_Static", "Qwen3-4B Static (Reference)", "256 tok", "-", "-"),
     ]
     for k_s, lbl, kv_s, w_rag, w_4b in rows_t1:
         r = ppl_res[k_s]
@@ -1839,35 +1839,35 @@ def main() -> None:
     print("=" * 120)
 
     print("\n" + "=" * 128)
-    print(" TABLO 2 — 36-SORULUK İZOLE QA & ÇOK-ADIMLI AKIL YÜRÜTME (Standart RAG vs Ephemeral v3.1 & Tam-KV Mantık Kontrolü)")
+    print(" TABLE 2 — 36-QUESTION ISOLATED QA & MULTI-HOP REASONING (Standard RAG vs. Ephemeral v3.1 & Full-KV Logic Check)")
     print("=" * 128)
     print(
-        f"{'Sistem & İzolasyon Kolu':<36} | {'Genel EM':>8} | {'Token F1':>8} | "
-        f"{'Zor Kod':>8} | {'2-Hop Köprü':>11} | {'Matematik':>9} | {'Mantık':>8}"
+        f"{'System & Isolation Arm':<42} | {'All EM':>8} | {'Token F1':>8} | "
+        f"{'Hard ID':>8} | {'2-Hop Brdg':>11} | {'Math EM':>9} | {'Logic EM':>8}"
     )
     print("-" * 128)
     for k_q, lbl in [
-        ("1.7B_Trunc", "1.7B Statik (Sınırlı-KV Kesik)"),
-        ("4B_Trunc", "4B Statik (Sınırlı-KV Kesik)"),
-        ("1.7B_BM25_RAG", "1.7B + Standart BM25 RAG (Sınırlı-KV)"),
-        ("4B_BM25_RAG", "4B + Standart BM25 RAG (Sınırlı-KV)"),
-        ("1.7B_Ephem_RetOnly", "1.7B + Ephem 2-Hop Geri-Çağırma (Logit Yok)"),
-        ("1.7B_Ephem_Full_v31", "1.7B + Tam Ephemeral v3.1 (Geri-Çağ.+Logit)"),
-        ("1.7B_FullKV_Static", "1.7B Statik (Tam-KV)"),
-        ("1.7B_FullKV_Ephem_v31", "1.7B + Ephemeral v3.1 (Tam-KV, Entropi Kapılı)"),
-        ("4B_FullKV_Static", "4B Statik (Tam-KV Tavan Referansı)"),
+        ("1.7B_Trunc", "1.7B Static (Bounded-KV Truncated)"),
+        ("4B_Trunc", "4B Static (Bounded-KV Truncated)"),
+        ("1.7B_BM25_RAG", "1.7B + Standard BM25 RAG (Bounded-KV)"),
+        ("4B_BM25_RAG", "4B + Standard BM25 RAG (Bounded-KV)"),
+        ("1.7B_Ephem_RetOnly", "1.7B + Ephem 2-Hop Retrieval (No Logit)"),
+        ("1.7B_Ephem_Full_v31", "1.7B + Full Ephemeral v3.1 (Ret.+Logit)"),
+        ("1.7B_FullKV_Static", "1.7B Static (Full-KV)"),
+        ("1.7B_FullKV_Ephem_v31", "1.7B + Ephemeral v3.1 (Full-KV, Gated)"),
+        ("4B_FullKV_Static", "4B Static (Full-KV Ceiling Reference)"),
     ]:
         rq = qa_res[k_q]
         print(
-            f"{lbl:<36} | {rq['em']:>7.1f}% | {rq['f1']:>7.1f}% | "
+            f"{lbl:<42} | {rq['em']:>7.1f}% | {rq['f1']:>7.1f}% | "
             f"{rq['id_em']:>7.1f}% | {rq['bridge_em']:>10.1f}% | "
             f"{rq['math_em']:>8.1f}% | {rq['logic_em']:>7.1f}%"
         )
     print("=" * 128)
-    print(f"Sıfır Kayma Garantisi (Qwen3-1.7B, 2.03B param): Erime Kayması = {small_drift:.6f}")
+    print(f"Zero-Drift Guarantee (Qwen3-1.7B, 2.03B params): Post-Reset Drift = {small_drift:.6f}")
 
-    # BM25 RAG'ın kaçırıp Ephemeral v3.1'in yakaladığı somut örnekler
-    print("\n--- İZOLASYON RÖNTGENİ: Standart BM25 RAG vs Ephemeral v3.1 Fark Örnekleri ---")
+    # Concrete examples missed by BM25 RAG and recovered by Ephemeral v3.1
+    print("\n--- ISOLATION X-RAY: Standard BM25 RAG vs. Ephemeral v3.1 Contrastive Examples ---")
     l_bm17 = qa_res["1.7B_BM25_RAG"]["logs"]          # type: ignore[assignment]
     l_bm4 = qa_res["4B_BM25_RAG"]["logs"]             # type: ignore[assignment]
     l_ret = qa_res["1.7B_Ephem_RetOnly"]["logs"]      # type: ignore[assignment]
@@ -1877,11 +1877,11 @@ def main() -> None:
     for i in range(len(l_ep)):
         if (l_ep[i]["em"] > l_bm17[i]["em"]) or (l_ep[i]["em"] > l_ret[i]["em"]):
             print(
-                f"\n  [{l_ep[i]['doc_id']} | Kategori: {l_ep[i]['type']}]\n"
-                f"  Soru             : {l_ep[i]['q']}\n"
-                f"  Gerçek Cevap     : {l_ep[i]['gold']}\n"
+                f"\n  [{l_ep[i]['doc_id']} | Category: {l_ep[i]['type']}]\n"
+                f"  Question         : {l_ep[i]['q']}\n"
+                f"  Gold Answer      : {l_ep[i]['gold']}\n"
                 f"  1.7B + BM25 RAG  : {l_bm17[i]['pred']!r} (EM={l_bm17[i]['em']:.0f}) | 4B + BM25 RAG: {l_bm4[i]['pred']!r} (EM={l_bm4[i]['em']:.0f})\n"
-                f"  1.7B + SadeceRet : {l_ret[i]['pred']!r} (EM={l_ret[i]['em']:.0f}) | 1.7B + Tam Ephem v3.1: {l_ep[i]['pred']!r} (EM={l_ep[i]['em']:.0f})"
+                f"  1.7B + RetOnly   : {l_ret[i]['pred']!r} (EM={l_ret[i]['em']:.0f}) | 1.7B + Full Ephem v3.1: {l_ep[i]['pred']!r} (EM={l_ep[i]['em']:.0f})"
             )
             shown += 1
             if shown >= 8:
@@ -1901,8 +1901,8 @@ def main() -> None:
             indent=2,
             ensure_ascii=False,
         )
-    print(f"\n[Grafik Kaydedildi] -> {out_plot}")
-    print(f"[JSON Özet Kaydedildi] -> {out_json}")
+    print(f"\n[Plot Saved] -> {out_plot}")
+    print(f"[JSON Summary Saved] -> {out_json}")
 
 
 if __name__ == "__main__":

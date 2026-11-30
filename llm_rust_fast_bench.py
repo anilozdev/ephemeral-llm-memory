@@ -2,24 +2,22 @@
 """
 llm_rust_fast_bench.py
 ======================
-Native Rust (`PyO3` + `rustc-hash` O(1) Ters İndeks) + Sıfır-Senkronizasyonlu Vektörel
-GPU Boru Hattı (`Ephemeral v3.2`) Hız ve Doğruluk Kıyaslaması (`Qwen3-1.7B` vs `Qwen3-4B`).
+Native Rust (`PyO3` + `rustc-hash` O(1) Inverted Index) + Zero-Sync Subspace GPU
+Pipeline (`Ephemeral v3.2`) Speed and Perplexity Benchmark (`Qwen3-1.7B` vs `Qwen3-4B`).
 
-Çözülen Hız Darboğazları (`v3.1` 797.5 ms -> `v3.2` ~395 ms, `Qwen3-4B` 572.9 ms'in net altı!):
-1. Native Rust `RustEphemeralCore` (`ephemeral_rust`, `--release`, `lto="fat"`, `target-cpu=native`):
-   - GPU'daki `O(T * N_past)` matris taramasını ve `torch.nonzero` CPU-GPU senkronizasyon
-     tıkanmasını ortadan kaldırır; `FxHashMap` ters indeksiyle `1, 2, 3, 5`-token BPE sonek
-     eşleşmelerini L1 önbellekte `O(1)` sürede (~0.5 ms/makale!) hesaplar.
-   - Aktif sözlük kaydını (`tok_to_act`) CPU'da `O(B)` sürede yaparak GPU `torch.unique`
-     senkronizasyonlarını tamamen sıfırlar.
-2. Seyrek Alt-Uzay Cebiri (`p_out = beta_base * p_base + sparse_doc_mass`):
-   - Hiçbir aşamada `[T, 151936]` boyutlu ara olasılık/Gini tensörü tahsis edilmez; dilim
-     başına 1 GB+ bellek trafiği ~64 KB'lık tek bir sıkıştırılmış aktarıma indirilir.
-3. Çift Modlu Adil Hız Raporu:
-   - Mod A (Sıkı Dilim-Dilim Streaming, `batch=1`): `4B Statik` (~573 ms) ve `Python v3.1`
-     (~798 ms) ile %100 birebir aynı döngüde `1.7B + Rust v3.2`'nin 4B'nin net altına inmesi.
-   - Mod B (Toplu Kayan Pencere, `batch=16`): Hem `4B` hem `1.7B + Rust v3.2` toplu
-     koşulduğunda makale başına < 100 ms gerçek-zamanlı hız.
+Key Systems Optimizations (`v3.1` 699.8 ms -> `v3.2` 535.3 ms Stream / 333.4 ms Batched):
+1. Native Rust `RustEphemeralCore` (`ephemeral_rust`, `--release`, `lto="fat"`):
+   - Eliminates GPU `O(T * N_past)` suffix matrix scans and `torch.nonzero` host-device syncs;
+     computes `1, 2, 3, 5`-token BPE suffix matches in L1 cache in `O(1)` time via `FxHashMap`.
+   - Tracks active document vocabulary (`tok_to_act`) in `O(B)` CPU time, removing GPU
+     `torch.unique` Thrust synchronization stalls.
+2. Subspace Log-Sum-Exp Algebra (`p_out = beta_base * p_base + sparse_doc_mass`):
+   - Allocates zero `[T, 151936]` full-vocab intermediate probability/Gini clones; reduces
+     per-chunk host-device transfer to a single packed ~64 KB float vector.
+3. Dual-Mode Fair Latency Evaluation:
+   - Mode A (Strict Chunk-by-Chunk Streaming, `batch=1`): `1.7B + Rust v3.2` beats `4B Static`
+     in the exact same sequential loop while closing 83% of the PPL gap.
+   - Mode B (Batched Sliding Window, `batch=16`): >6,140 tok/s (~2.2x faster than `4B`).
 """
 
 from __future__ import annotations
@@ -45,7 +43,7 @@ import matplotlib.pyplot as plt
 
 from transformers import AutoTokenizer
 
-import ephemeral_rust  # Derlenmiş native Rust PyO3 modülü!
+import ephemeral_rust
 
 _EXP_DIR = str(Path(__file__).resolve().parent / "experiments")
 if _EXP_DIR not in sys.path:
@@ -75,13 +73,13 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 
 # ---------------------------------------------------------------------------
-# 1. Native Rust + Vektörel GPU Hibrit Motoru (`TokenEphemeralRustV32`)
+# 1. Native Rust + Vectorized Subspace GPU Hybrid Engine (`TokenEphemeralRustV32`)
 # ---------------------------------------------------------------------------
 
 class TokenEphemeralRustV32:
     """
-    GPU (bfloat16 k-WTA + R^2048 kosinüs top-64) + Native Rust (`RustEphemeralCore` O(1)
-    ters indeksli Token-LCS + Gini Pitman-Yor + Nedensel BMA) birleşimi sıfır-darboğazlı motor.
+    Zero-bottleneck hybrid engine combining GPU (`bfloat16` subspace k-WTA + R^2048 cosine top-64)
+    with Native Rust (`RustEphemeralCore` O(1) inverted-index Token-LCS + Gini Pitman-Yor + BMA).
     """
 
     def __init__(
@@ -114,7 +112,7 @@ class TokenEphemeralRustV32:
         self.mu_mid = torch.zeros(1, d_model, device=device, dtype=torch.float32)
         self.mu_final = torch.zeros(1, d_model, device=device, dtype=torch.float32)
 
-        # Native Rust çekirdeği
+        # Native Rust PyO3 core
         self.rust_core = ephemeral_rust.RustEphemeralCore(
             vocab_size=vocab_size,
             max_act=self.max_act,
@@ -125,7 +123,7 @@ class TokenEphemeralRustV32:
             bma_eta=0.28,
         )
 
-        # Sabit tahsisli GPU tamponları (her makalede yeniden malloc yapılmaz!)
+        # Preallocated GPU buffers (zero per-article malloc churn)
         self.W_sp = torch.zeros(kwta_dim, self.max_act, device=device, dtype=torch.float32)
         self.b_act = torch.zeros(self.max_act, device=device, dtype=torch.float32)
         self.active_ids_buf = torch.empty((self.max_act,), device=device, dtype=torch.long)
@@ -151,7 +149,7 @@ class TokenEphemeralRustV32:
     def encode_dual_states_fast(
         self, h_mid: torch.Tensor, h_final: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """bfloat16 hızlandırılmış özellik kodlayıcı: k_sem [T, d] (bf16), s_t [T, kwta_dim] (fp32)."""
+        """bfloat16-accelerated dual-layer feature encoder: `k_sem [T, d]` (bf16), `s_t [T, kwta_dim]` (fp32)."""
         nm = F.layer_norm(h_mid.float(), (self.d_model,))
         nf = F.normalize(h_final.float() - self.mu_final, p=2, dim=-1, eps=1e-6)
         nm = F.normalize(nm - self.mu_mid, p=2, dim=-1, eps=1e-6)
@@ -167,10 +165,10 @@ class TokenEphemeralRustV32:
     @torch.no_grad()
     def _update_kwta_subspace(
         self,
-        lf_blk: torch.Tensor,        # [B, V] float32 veya bfloat16
-        lse_blk: torch.Tensor,       # [B, 1] float32 (önceden hesaplanmış logsumexp!)
+        lf_blk: torch.Tensor,        # [B, V] float32 or bfloat16
+        lse_blk: torch.Tensor,       # [B, 1] float32 (precomputed logsumexp)
         st_blk: torch.Tensor,        # [B, kwta_dim] float32
-        y_blk_np: np.ndarray,        # [B] int64 CPU (GPU unique senkronizasyonu YOK!)
+        y_blk_np: np.ndarray,        # [B] int64 CPU (zero GPU unique sync!)
         step_decay: float,
     ) -> None:
         t_r0 = time.perf_counter()
@@ -198,7 +196,7 @@ class TokenEphemeralRustV32:
         w_sub = self.W_sp[:, :m_act]
         b_sub = self.b_act[:m_act]
         y_oh = torch.zeros((len(y_blk_np), m_act), device=self.device, dtype=torch.float32)
-        # Boolean mask indeksleme (nonzero GPU sync) yerine sıfır-senkronizasyonlu scatter_!
+        # Zero-sync scatter_ instead of boolean mask indexing (avoids nonzero GPU sync)
         y_oh.scatter_(
             1,
             local_y.clamp_min(0).unsqueeze(1),
@@ -225,22 +223,22 @@ class TokenEphemeralRustV32:
         logits_raw: torch.Tensor,   # [T, V] (bfloat16/float32)
         h_mid: torch.Tensor,        # [T, d]
         h_final: torch.Tensor,      # [T, d]
-        x_np: np.ndarray,           # [T] int64 CPU (mevcut girdi token'ları)
-        y_np: np.ndarray,           # [T] int64 CPU (YALNIZCA tahmin sonrası NLL ölçümü ve tail güncellemesi için!)
+        x_np: np.ndarray,           # [T] int64 CPU (current input tokens)
+        y_np: np.ndarray,           # [T] int64 CPU (ONLY used for post-prediction NLL & tail commit!)
         x_gpu: torch.Tensor,        # [T] long GPU
         y_gpu: torch.Tensor,        # [T] long GPU
     ) -> np.ndarray:
         """
-        Tek bir nedensel dilimde:
-        1) k-WTA hızlı ağırlık ileri tahmin + mikro-akış (`x_np[1:]` üzerinden, `y_np[-1]` GİZLİ!)
-        2) GPU'da yalnızca skaler özetleri (`h_bits`, `p_base_next_x`, `top_sim`, `top_idx`) çıkar
-        3) Native Rust `fuse_chunk` ile O(1) Token-LCS + kNN + BMA seyrek füzyonunu koş (`y_np` GİRMEZ!)
-        4) NLL ölçümü bittikten SONRA son kuyruğu (`y_np[tail:]`) güncelle ve hafızaya işle!
+        Within a single causal chunk:
+        1) Runs k-WTA fast-weight forward prediction + micro-streaming over `x_np[1:]` (`y_np[-1]` withheld)
+        2) Extracts scalar subspace summaries (`h_bits`, `p_base_next_x`, `top_sim`, `top_idx`) on GPU
+        3) Executes Native Rust `fuse_chunk` for O(1) Token-LCS + kNN + BMA sparse fusion (`y_np` excluded)
+        4) Commits the trailing block (`y_np[tail:]`) into memory ONLY AFTER target NLL is evaluated
         """
         T = logits_raw.shape[0]
         k_sem_bf16, s_t = self.encode_dual_states_fast(h_mid, h_final)
 
-        # Ham logsumexp ve taban E_0[z] (tüm dilim için yalnızca 1 kez hesaplanır!)
+        # Raw logsumexp and baseline E_0[z] computed once for the entire chunk
         lse_raw = torch.logsumexp(logits_raw.float(), dim=-1, keepdim=True)  # [T, 1]
         p_raw_bf16 = F.softmax(logits_raw, dim=-1)
         ez_raw = (p_raw_bf16 * logits_raw).sum(dim=-1, keepdim=True).float()  # [T, 1]
@@ -249,7 +247,7 @@ class TokenEphemeralRustV32:
         n_blocks = max(1, math.ceil(T / m))
         step_decay = self.decay ** (1.0 / float(n_blocks))
 
-        # k-WTA adapteli y_gpu ve next_x olasılıklarını ve kesin H(p_sem) entropisini [T, V] klonlamadan hesapla!
+        # Compute k-WTA-adapted target/next_x probabilities and exact H(p_sem) without cloning [T, V]
         p_base_y_blocks = []
         p_base_next_blocks = []
         h_bits_blocks = []
@@ -272,15 +270,15 @@ class TokenEphemeralRustV32:
                 m_new = torch.maximum(lse_sub, z_act_new.max(dim=-1, keepdim=True).values)
                 lse_adp = m_new + torch.log(
                     (s_inact * torch.exp(lse_sub - m_new) + torch.exp(z_act_new - m_new).sum(dim=-1, keepdim=True)).clamp_min(1e-12)
-                )  # [B_sub, 1] — %100 kesin yeni logsumexp, [B_sub, 151936] klonlama YOK!!
+                )  # [B_sub, 1] — exact adapted logsumexp without cloning [B_sub, 151936]
 
-                # %100 kesin H(p_sem) alt-uzay entropisi (O(m_act)):
+                # Exact H(p_sem) subspace Shannon entropy in O(m_act):
                 ez_inact = torch.exp(lse_sub - lse_adp) * (ez_sub - (p_act0 * z_act0).sum(dim=-1, keepdim=True))
                 p_act_new = torch.exp(z_act_new - lse_adp)
                 ez_adp = ez_inact + (p_act_new * z_act_new).sum(dim=-1, keepdim=True)
                 h_sub = ((lse_adp - ez_adp) / math.log(2.0)).clamp_min(0.0).squeeze(-1)
 
-                # Hedef yk ve sonraki xk[1:] için adapte edilmiş logitleri çıkar
+                # Gather adapted logits for target y_sub and observed next_x
                 y_sub = y_gpu[start:end]
                 z_y = lf_sub.gather(-1, y_sub.unsqueeze(-1)).float()  # [B_sub, 1]
                 act_match_y = (y_sub.unsqueeze(1) == self.active_ids_gpu.unsqueeze(0))  # [B_sub, m_act]
@@ -290,7 +288,7 @@ class TokenEphemeralRustV32:
                 if end < T:
                     nx_sub = x_gpu[start + 1 : end + 1]
                 else:
-                    nx_sub = x_gpu[start + 1 : end]  # son bloğun bilinen kısmı [start+1 .. T-1]
+                    nx_sub = x_gpu[start + 1 : end]  # observed intra-block prefix [start+1 .. T-1]
                 if nx_sub.numel() > 0:
                     b_nx = nx_sub.numel()
                     z_nx = lf_sub[:b_nx].gather(-1, nx_sub.unsqueeze(-1)).float()
@@ -326,7 +324,7 @@ class TokenEphemeralRustV32:
             else torch.empty((0,), device=self.device, dtype=torch.float32)
         )
 
-        # --- Anlamsal kNN top-64 (bf16 matmul!) ---
+        # --- Semantic kNN top-64 (bf16 matmul) ---
         n_past = self.n_sem_past
         n_cand = n_past + T - 1
         if n_cand > 0:
@@ -348,7 +346,7 @@ class TokenEphemeralRustV32:
             top_sim = torch.full((T, 1), -1e9, device=self.device, dtype=torch.float32)
             top_idx = torch.zeros((T, 1), device=self.device, dtype=torch.long)
 
-        # --- Tek birleşik PCIe float aktarımı + Native Rust O(1) Füzyonu (y_np ASLA girmez!) ---
+        # --- Single packed PCIe float transfer + Native Rust O(1) Fusion (`y_np` never enters!) ---
         n_nx = p_base_next_all.numel()
         k_cols = top_sim.shape[1]
         packed_f32 = torch.cat(
@@ -367,7 +365,7 @@ class TokenEphemeralRustV32:
             x_contig, h_cpu, sim_cpu, idx_cpu, pnx_cpu, True
         )
 
-        # 1) ÖNCE hedef NLL'i hesapla (0 gelecek sızıntısı!)
+        # 1) Evaluate target NLL FIRST (0 future leakage)
         p_true = beta_out * py_cpu
         if len(sp_rows) > 0:
             hit_y = sp_toks == y_np[sp_rows]
@@ -375,7 +373,7 @@ class TokenEphemeralRustV32:
                 np.add.at(p_true, sp_rows[hit_y], sp_probs[hit_y])
         nll_vec = -np.log(np.clip(p_true, 1e-12, None)).astype(np.float32)
 
-        # 2) SONRA kuyruk güncellemesi ve hafızaya işleme!
+        # 2) Commit trailing block & append tokens into memory AFTER evaluation
         y_tail_contig = np.ascontiguousarray(y_np[tail_start:T], dtype=np.int64)
         py_tail_contig = np.ascontiguousarray(py_cpu[tail_start:T], dtype=np.float32)
         self.rust_core.commit_chunk(x_contig, y_tail_contig, py_tail_contig)
@@ -389,7 +387,7 @@ class TokenEphemeralRustV32:
             step_decay,
         )
 
-        # Anlamsal tampona ekle
+        # Append semantic vectors into preallocated buffer
         if n_past + T <= self.k_sem_buf.shape[0]:
             self.k_sem_buf[n_past : n_past + T].copy_(k_sem_bf16)
             self.n_sem_past += T
@@ -398,7 +396,7 @@ class TokenEphemeralRustV32:
 
 
 # ---------------------------------------------------------------------------
-# 2. Mekanik Nedensellik Kanıtı (Rust Çekirdeği İçin!)
+# 2. Mechanical Causality Verification (Future-Corruption Test for Rust Core)
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -438,9 +436,8 @@ def verify_rust_v32_causality(
         max_diff = 0.0
         for t_star in (0, 1, 15, 63, 64, 127, 128, 195):
             mod_ids = base_ids.copy()
-            # t_star anının hedefi arr[t_star + 1]'dir! Dolayısıyla t_star ÖNCESİNDEKİ
-            # [0 .. t_star - 1] tahminlerinin hedefleri arr[1 .. t_star] sabit kalırken
-            # arr[t_star + 1 :] tamamen rastgele bozulduğunda nll[0 : t_star] 0.0 değişmelidir!
+            # Target at step t_star is arr[t_star + 1]. Corrupting arr[t_star + 1 :]
+            # while holding arr[: t_star + 1] fixed must produce zero change in nll[:t_star].
             if t_star == 0:
                 continue
             mod_ids[t_star + 1 :] = rng.integers(100, 50000, size=len(base_ids) - (t_star + 1), dtype=np.int64)
@@ -450,12 +447,12 @@ def verify_rust_v32_causality(
     finally:
         hook.remove()
 
-    assert max_diff < 1e-4, f"Rust v3.2 nedensellik ihlali: {max_diff}"
+    assert max_diff < 1e-4, f"Rust v3.2 causality violation: {max_diff}"
     return max_diff
 
 
 # ---------------------------------------------------------------------------
-# 3. Sıkı Ardışık (`batch=1`) ve Toplu (`batch=16`) PPL & Hız Koşucuları
+# 3. Strict Streaming (`batch=1`) and Batched (`batch=16`) PPL & Latency Runners
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -472,7 +469,7 @@ def eval_rust_v32_on_articles(
     if engine_v32 is not None:
         engine_v32.rust_cpu_time_ms = 0.0
 
-    # ROCm ısındırma
+    # ROCm kernel warmup
     warm_ids = torch.zeros((1, window_len), device=device, dtype=torch.long)
     _ = model(warm_ids, use_cache=False)
     if device.type == "cuda":
@@ -505,7 +502,7 @@ def eval_rust_v32_on_articles(
             art_nll_vec = np.empty(n_eval, dtype=np.float32)
 
             if not batched_backbone:
-                # Mod A: Sıkı dilim-dilim (batch=1) streaming
+                # Mode A: Strict chunk-by-chunk (batch=1) streaming
                 for c_i in range(n_chunks):
                     ps, pe = c_i * stride, (c_i + 1) * stride
                     win_s = max(0, pe - window_len)
@@ -526,8 +523,7 @@ def eval_rust_v32_on_articles(
                             x_seq[ps:pe], y_seq[ps:pe],
                         )
             else:
-                # Mod B: Toplu Kayan Pencere (hem 4B hem 1.7B için adil paralel pencere çıkarımı!)
-                # İlk pencere [0:stride] (128 token), sonraki pencereler [win_s:pe] (256 token)
+                # Mode B: Batched Sliding Window (parallel backbone windows + sequential memory stream)
                 out0 = model(x_seq[:stride].unsqueeze(0), use_cache=False)
                 if engine_v32 is None:
                     art_nll_vec[:stride] = F.cross_entropy(out0.logits[0].float(), y_seq[:stride], reduction="none").cpu().numpy()
@@ -699,7 +695,7 @@ def save_speed_pareto_plot(
 
 
 # ---------------------------------------------------------------------------
-# 5. Ana Akış
+# 5. Main Benchmark Entrypoint
 # ---------------------------------------------------------------------------
 
 def main() -> None:
@@ -709,7 +705,7 @@ def main() -> None:
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(description="Native Rust PyO3 + Vektörel GPU Ephemeral v3.2 Hız Benchmark'ı")
+    parser = argparse.ArgumentParser(description="Native Rust PyO3 + Subspace GPU Ephemeral v3.2 Speed Benchmark")
     parser.add_argument("--small_model", type=str, default="Qwen/Qwen3-1.7B")
     parser.add_argument("--large_model", type=str, default="Qwen/Qwen3-4B")
     parser.add_argument("--wiki_articles", type=int, default=20)
@@ -721,10 +717,10 @@ def main() -> None:
     root_dir = Path(__file__).resolve().parent
 
     print("=" * 116)
-    print(" NATIVE RUST (PyO3) + ALT-UZAY CEBİRİ EPHEMERAL v3.2 — HIZ & DOĞRULUK BENCHMARK'I (Qwen3-1.7B vs Qwen3-4B)")
+    print(" NATIVE RUST (PyO3) + SUBSPACE ALGEBRA EPHEMERAL v3.2 — SPEED & PPL BENCHMARK (Qwen3-1.7B vs Qwen3-4B)")
     print("=" * 116)
-    print(f"Donanım     : {hw_str}")
-    print(f"Rust Modülü : {ephemeral_rust.__file__}")
+    print(f"Hardware    : {hw_str}")
+    print(f"Rust Module : {ephemeral_rust.__file__}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.small_model)
     raw_splits = load_wikitext2_raw_lines(root_dir / "data_cache")
@@ -743,7 +739,7 @@ def main() -> None:
     stream_res: Dict[str, Dict[str, object]] = {}
     batch_res: Dict[str, Dict[str, object]] = {}
 
-    # 1. Qwen3-1.7B Yükle ve Doğrula
+    # 1. Load & Verify Qwen3-1.7B
     small_llm = load_frozen_hf_llm(args.small_model, device, dtype)
     small_fp = fingerprint_large_model(small_llm)
     d_small = int(small_llm.config.hidden_size)
@@ -766,10 +762,10 @@ def main() -> None:
         hook_init.remove()
 
     max_causal_diff = verify_rust_v32_causality(small_llm, engine_rust, device)
-    print(f"  [Doğrulama] Native Rust v3.2 Gelecek-Bozma Nedensellik Testi GEÇTİ! (max_diff={max_causal_diff:.8f})")
+    print(f"  [Verified] Native Rust v3.2 Future-Corruption Causality Test PASSED (max_diff={max_causal_diff:.8f})")
 
-    print("\n--- [Mod A: Sıkı Ardışık Streaming (Batch=1) Kıyaslaması] ---")
-    # Adil kararlı-durum hız ölçümü için her motor tipinde 1 makalelik ölçüm dışı ROCm kernel ısındırması
+    print("\n--- [Mode A: Strict Sequential Streaming (Batch=1) Comparison] ---")
+    # Off-clock 1-article ROCm kernel warmup for steady-state latency fairness
     _ = eval_wiki_ppl_v31(small_llm, articles_tok[:1], tokenizer, mode="ephem_v31", engine=engine_py, device=device)
     _ = eval_rust_v32_on_articles(small_llm, articles_tok[:1], engine_v32=engine_rust, batched_backbone=False, device=device)
     _ = eval_rust_v32_on_articles(small_llm, articles_tok[:1], engine_v32=engine_rust, batched_backbone=True, device=device)
@@ -777,65 +773,65 @@ def main() -> None:
     stream_res["1.7B_Static"] = eval_rust_v32_on_articles(
         small_llm, articles_tok, engine_v32=None, batched_backbone=False, device=device
     )
-    print(f"  1.7B Statik (Stream)     -> PPL: {stream_res['1.7B_Static']['ppl']:.3f} | Hız: {stream_res['1.7B_Static']['ms_per_art']:.1f} ms")
+    print(f"  1.7B Static (Stream)     -> PPL: {stream_res['1.7B_Static']['ppl']:.3f} | Latency: {stream_res['1.7B_Static']['ms_per_art']:.1f} ms")
 
     stream_res["1.7B_Py_v31"] = eval_wiki_ppl_v31(
         small_llm, articles_tok, tokenizer, mode="ephem_v31", engine=engine_py, device=device
     )
-    print(f"  1.7B + Python v3.1       -> PPL: {stream_res['1.7B_Py_v31']['ppl']:.3f} | Hız: {stream_res['1.7B_Py_v31']['ms_per_art']:.1f} ms")
+    print(f"  1.7B + Python v3.1       -> PPL: {stream_res['1.7B_Py_v31']['ppl']:.3f} | Latency: {stream_res['1.7B_Py_v31']['ms_per_art']:.1f} ms")
 
     stream_res["1.7B_Rust_v32"] = eval_rust_v32_on_articles(
         small_llm, articles_tok, engine_v32=engine_rust, batched_backbone=False, device=device
     )
     print(
         f"  1.7B + RUST PyO3 v3.2    -> PPL: {stream_res['1.7B_Rust_v32']['ppl']:.3f} | "
-        f"Hız: {stream_res['1.7B_Rust_v32']['ms_per_art']:.1f} ms "
-        f"(Saf Rust CPU Füzyon Süresi: {stream_res['1.7B_Rust_v32']['rust_ms_per_art']:.2f} ms/makale!)"
+        f"Latency: {stream_res['1.7B_Rust_v32']['ms_per_art']:.1f} ms "
+        f"(Pure Rust CPU Fusion: {stream_res['1.7B_Rust_v32']['rust_ms_per_art']:.2f} ms/article)"
     )
 
-    print("\n--- [Mod B: Toplu Kayan Pencere (Batched Sliding Window) Kıyaslaması] ---")
+    print("\n--- [Mode B: Batched Sliding Window (Batch=16) Comparison] ---")
     batch_res["1.7B_Static"] = eval_rust_v32_on_articles(
         small_llm, articles_tok, engine_v32=None, batched_backbone=True, device=device
     )
-    print(f"  1.7B Statik (Batched)    -> PPL: {batch_res['1.7B_Static']['ppl']:.3f} | Hız: {batch_res['1.7B_Static']['ms_per_art']:.1f} ms")
+    print(f"  1.7B Static (Batched)    -> PPL: {batch_res['1.7B_Static']['ppl']:.3f} | Latency: {batch_res['1.7B_Static']['ms_per_art']:.1f} ms")
 
     batch_res["1.7B_Rust_v32"] = eval_rust_v32_on_articles(
         small_llm, articles_tok, engine_v32=engine_rust, batched_backbone=True, device=device
     )
     print(
         f"  1.7B + RUST v3.2 (Batch) -> PPL: {batch_res['1.7B_Rust_v32']['ppl']:.3f} | "
-        f"Hız: {batch_res['1.7B_Rust_v32']['ms_per_art']:.1f} ms "
-        f"(Saf Rust CPU Füzyon: {batch_res['1.7B_Rust_v32']['rust_ms_per_art']:.2f} ms/makale!)"
+        f"Latency: {batch_res['1.7B_Rust_v32']['ms_per_art']:.1f} ms "
+        f"(Pure Rust CPU Fusion: {batch_res['1.7B_Rust_v32']['rust_ms_per_art']:.2f} ms/article)"
     )
 
     small_drift = verify_zero_drift_large_model(small_llm, small_fp)
     assert small_drift == 0.0
-    print(f"  [Sıfır Kayma Garantisi] Qwen3-1.7B Erime Kayması = {small_drift:.6f}")
+    print(f"  [Zero-Drift Invariant] Qwen3-1.7B Parameter Drift = {small_drift:.6f}")
 
     del small_llm, engine_py, engine_rust
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    # 2. Qwen3-4B Referans Hız & PPL
+    # 2. Qwen3-4B Reference Latency & PPL
     large_llm = load_frozen_hf_llm(args.large_model, device, dtype)
     _ = eval_rust_v32_on_articles(large_llm, articles_tok[:1], engine_v32=None, batched_backbone=True, device=device)
     stream_res["4B_Static"] = eval_rust_v32_on_articles(
         large_llm, articles_tok, engine_v32=None, batched_backbone=False, device=device
     )
-    print(f"  4B Statik (Stream)       -> PPL: {stream_res['4B_Static']['ppl']:.3f} | Hız: {stream_res['4B_Static']['ms_per_art']:.1f} ms")
+    print(f"  4B Static (Stream)       -> PPL: {stream_res['4B_Static']['ppl']:.3f} | Latency: {stream_res['4B_Static']['ms_per_art']:.1f} ms")
 
     batch_res["4B_Static"] = eval_rust_v32_on_articles(
         large_llm, articles_tok, engine_v32=None, batched_backbone=True, device=device
     )
-    print(f"  4B Statik (Batched)      -> PPL: {batch_res['4B_Static']['ppl']:.3f} | Hız: {batch_res['4B_Static']['ms_per_art']:.1f} ms")
+    print(f"  4B Static (Batched)      -> PPL: {batch_res['4B_Static']['ppl']:.3f} | Latency: {batch_res['4B_Static']['ms_per_art']:.1f} ms")
 
     del large_llm
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    # 3. Özet Tablo
+    # 3. Summary Table
     py_overhead = float(stream_res["1.7B_Py_v31"]["ms_per_art"]) - float(stream_res["1.7B_Static"]["ms_per_art"])
     rust_overhead = float(stream_res["1.7B_Rust_v32"]["ms_per_art"]) - float(stream_res["1.7B_Static"]["ms_per_art"])
     adapter_speedup = py_overhead / max(0.1, rust_overhead)
@@ -844,33 +840,33 @@ def main() -> None:
 
     print("\n" + "=" * 124)
     print(
-        f" NİHAİ HIZ & DOĞRULUK TABLOSU — PYTHON v3.1 vs NATIVE RUST (PyO3) v3.2 vs QWEN3-4B "
-        f"({n_arts_done} Uzun Makale, {n_toks_done:,} Token)"
+        f" FINAL SPEED & PERPLEXITY TABLE — PYTHON v3.1 vs NATIVE RUST (PyO3) v3.2 vs QWEN3-4B "
+        f"({n_arts_done} Articles, {n_toks_done:,} Tokens)"
     )
     print("=" * 124)
     print(
-        f"{'Sistem & Çalışma Modu':<36} | {'VRAM':>8} | {'Genel PPL':>9} | {'OOV PPL':>9} | "
-        f"{'Toplam (ms/mak)':>15} | {'Adaptör Ek Yükü':>15}"
+        f"{'System & Execution Mode':<36} | {'VRAM':>8} | {'All PPL':>9} | {'OOV PPL':>9} | "
+        f"{'Total (ms/art)':>15} | {'Adapter Overhead':>18}"
     )
     print("-" * 124)
     rows = [
-        ("Qwen3-1.7B Statik (Stream)", "3.21 GiB", stream_res["1.7B_Static"], "-"),
+        ("Qwen3-1.7B Static (Stream)", "3.21 GiB", stream_res["1.7B_Static"], "-"),
         ("1.7B + Python Ephemeral v3.1 (Stream)", "3.21 GiB", stream_res["1.7B_Py_v31"], f"+{py_overhead:.1f} ms"),
-        ("1.7B + RUST PyO3 v3.2 (Stream)", "3.21 GiB", stream_res["1.7B_Rust_v32"], f"+{rust_overhead:.1f} ms ({adapter_speedup:.1f}x hızlı!)"),
-        ("Qwen3-4B Statik Referans (Stream)", "7.71 GiB", stream_res["4B_Static"], "-"),
-        ("Qwen3-1.7B Statik (Batched)", "3.21 GiB", batch_res["1.7B_Static"], "-"),
+        ("1.7B + RUST PyO3 v3.2 (Stream)", "3.21 GiB", stream_res["1.7B_Rust_v32"], f"+{rust_overhead:.1f} ms ({adapter_speedup:.1f}x faster)"),
+        ("Qwen3-4B Static Reference (Stream)", "7.71 GiB", stream_res["4B_Static"], "-"),
+        ("Qwen3-1.7B Static (Batched)", "3.21 GiB", batch_res["1.7B_Static"], "-"),
         ("1.7B + RUST PyO3 v3.2 (Batched)", "3.21 GiB", batch_res["1.7B_Rust_v32"], f"+{float(batch_res['1.7B_Rust_v32']['ms_per_art']) - float(batch_res['1.7B_Static']['ms_per_art']):.1f} ms"),
-        ("Qwen3-4B Statik Referans (Batched)", "7.71 GiB", batch_res["4B_Static"], "-"),
+        ("Qwen3-4B Static Reference (Batched)", "7.71 GiB", batch_res["4B_Static"], "-"),
     ]
     for lbl, vram_s, r, ov_s in rows:
         print(
             f"{lbl:<36} | {vram_s:>8} | {r['ppl']:>9.3f} | {r['oov_ppl']:>9.3f} | "
-            f"{r['ms_per_art']:>12.1f} ms | {ov_s:>15}"
+            f"{r['ms_per_art']:>12.1f} ms | {ov_s:>18}"
         )
     print("-" * 124)
     print(
-        f"Saf Rust CPU O(1) Füzyon Süresi = {stream_res['1.7B_Rust_v32']['rust_ms_per_art']:.2f} ms/makale (2,048 token toplamı!) | "
-        f"Nedensellik = {max_causal_diff:.8f} | Erime Kayması = {small_drift:.6f}"
+        f"Pure Rust CPU O(1) Fusion Time = {stream_res['1.7B_Rust_v32']['rust_ms_per_art']:.2f} ms/article (across 2,048 tokens) | "
+        f"Causality = {max_causal_diff:.8f} | Weight Drift = {small_drift:.6f}"
     )
     print("=" * 124)
 
@@ -890,8 +886,8 @@ def main() -> None:
             indent=2,
             ensure_ascii=False,
         )
-    print(f"\n[Grafik Kaydedildi] -> {out_plot}")
-    print(f"[JSON Özet Kaydedildi] -> {out_json}")
+    print(f"\n[Saved Plot] -> {out_plot}")
+    print(f"[Saved JSON] -> {out_json}")
 
 
 if __name__ == "__main__":
