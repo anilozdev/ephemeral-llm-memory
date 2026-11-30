@@ -599,7 +599,7 @@ def eval_rust_v32_on_articles(
 
 
 # ---------------------------------------------------------------------------
-# 4. Hız vs Kalite (Pareto) Grafiği (`results/llm_rust_speed_pareto.png`)
+# 4. Speed vs. Perplexity Pareto Figure (`results/llm_rust_speed_pareto.png`)
 # ---------------------------------------------------------------------------
 
 def save_speed_pareto_plot(
@@ -610,23 +610,29 @@ def save_speed_pareto_plot(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.8, 6.4), dpi=180)
 
-    # Sol Grafik: Sıkı Streaming (Batch=1) Makale Başına Süre (ms) & Adaptör Ek Yükü Kırılımı
+    # Left Panel: Strict Streaming (Batch=1) Latency per Article (ms) & Adapter Overhead
     s_keys = ["1.7B_Static", "1.7B_Py_v31", "1.7B_Rust_v32", "4B_Static"]
     s_lbls = [
-        "Qwen3-1.7B\nStatik\n(3.21 GiB)",
+        "Qwen3-1.7B\nStatic\n(3.21 GiB)",
         "1.7B + Python\nEphemeral v3.1\n(3.21 GiB)",
-        "1.7B + RUST PyO3\nEphemeral v3.2\n(3.21 GiB)",
-        "Qwen3-4B\nStatik Referans\n(7.71 GiB)",
+        "1.7B + Rust PyO3\nEphemeral v3.2\n(3.21 GiB)",
+        "Qwen3-4B\nStatic Reference\n(7.71 GiB)",
     ]
     ms_vals = [float(stream_res[k]["ms_per_art"]) for k in s_keys]
     ppls = [float(stream_res[k]["ppl"]) for k in s_keys]
     colors = ["#64748b", "#f59e0b", "#10b981", "#1e293b"]
 
     bars = ax1.bar(np.arange(len(s_keys)), ms_vals, width=0.52, color=colors, alpha=0.92)
-    ax1.axhline(float(stream_res["4B_Static"]["ms_per_art"]), color="#dc2626", linestyle="--", linewidth=1.8, label="Qwen3-4B Hız Eşiği")
+    ax1.axhline(
+        float(stream_res["4B_Static"]["ms_per_art"]),
+        color="#dc2626",
+        linestyle="--",
+        linewidth=1.8,
+        label="Qwen3-4B Latency Threshold",
+    )
 
-    ax1.set_title("Makale Başına Çalışma Süresi (ms — Düşük Daha Hızlı, Batch=1 Streaming)", fontsize=11.3, fontweight="bold")
-    ax1.set_ylabel("Süre (ms / makale)", fontsize=10.5)
+    ax1.set_title("Per-Article Latency (ms — Lower is Faster, Batch=1 Streaming)", fontsize=11.3, fontweight="bold")
+    ax1.set_ylabel("Latency (ms / article)", fontsize=10.5)
     ax1.set_xticks(np.arange(len(s_keys)))
     ax1.set_xticklabels(s_lbls, fontsize=9.2)
     ax1.set_ylim(0, max(ms_vals) * 1.22)
@@ -646,18 +652,26 @@ def save_speed_pareto_plot(
             fontweight="bold",
         )
 
-    # Sağ Grafik: Hız (ms) vs Perplexity (PPL) Pareto Eğrisi (Hem Streaming Hem Batched!)
+    # Right Panel: Latency (ms) vs. Perplexity (PPL) Pareto Frontier (Streaming & Batched)
     pts = [
-        ("1.7B Statik (Stream)", stream_res["1.7B_Static"]["ms_per_art"], stream_res["1.7B_Static"]["ppl"], "#64748b", "o", 110),
+        ("1.7B Static (Stream)", stream_res["1.7B_Static"]["ms_per_art"], stream_res["1.7B_Static"]["ppl"], "#64748b", "o", 110),
         ("1.7B + Python v3.1 (Stream)", stream_res["1.7B_Py_v31"]["ms_per_art"], stream_res["1.7B_Py_v31"]["ppl"], "#f59e0b", "s", 130),
-        ("1.7B + RUST v3.2 (Stream)", stream_res["1.7B_Rust_v32"]["ms_per_art"], stream_res["1.7B_Rust_v32"]["ppl"], "#10b981", "*", 240),
-        ("4B Statik (Stream, 7.7GB)", stream_res["4B_Static"]["ms_per_art"], stream_res["4B_Static"]["ppl"], "#1e293b", "D", 130),
-        ("1.7B + RUST v3.2 (Batched)", batch_res["1.7B_Rust_v32"]["ms_per_art"], batch_res["1.7B_Rust_v32"]["ppl"], "#059669", "P", 190),
-        ("4B Statik (Batched, 7.7GB)", batch_res["4B_Static"]["ms_per_art"], batch_res["4B_Static"]["ppl"], "#334155", "^", 140),
+        ("1.7B + Rust v3.2 (Stream)", stream_res["1.7B_Rust_v32"]["ms_per_art"], stream_res["1.7B_Rust_v32"]["ppl"], "#10b981", "*", 240),
+        ("4B Static (Stream, 7.7 GiB)", stream_res["4B_Static"]["ms_per_art"], stream_res["4B_Static"]["ppl"], "#1e293b", "D", 130),
+        ("1.7B + Rust v3.2 (Batched)", batch_res["1.7B_Rust_v32"]["ms_per_art"], batch_res["1.7B_Rust_v32"]["ppl"], "#059669", "P", 190),
+        ("4B Static (Batched, 7.7 GiB)", batch_res["4B_Static"]["ms_per_art"], batch_res["4B_Static"]["ppl"], "#334155", "^", 140),
     ]
 
     for lbl, x_ms, y_ppl, col, mk, sz in pts:
-        ax2.scatter([float(x_ms)], [float(y_ppl)], color=col, marker=mk, s=sz, label=f"{lbl}: {x_ms:.0f}ms, PPL {y_ppl:.2f}", zorder=4)
+        ax2.scatter(
+            [float(x_ms)],
+            [float(y_ppl)],
+            color=col,
+            marker=mk,
+            s=sz,
+            label=f"{lbl}: {x_ms:.0f} ms, PPL {y_ppl:.2f}",
+            zorder=4,
+        )
         ax2.annotate(
             lbl.split(" (")[0],
             xy=(float(x_ms), float(y_ppl)),
@@ -667,14 +681,14 @@ def save_speed_pareto_plot(
             fontweight="bold",
         )
 
-    ax2.set_title("Hız vs Doğruluk Pareto Uzayı (Sol-Alt Köşe En İyi!)", fontsize=11.5, fontweight="bold")
-    ax2.set_xlabel("Makale Başına Süre (ms — Sol Daha Hızlı)", fontsize=10.5)
-    ax2.set_ylabel("WikiText-2 Genel Perplexity (Alt Daha Doğru)", fontsize=10.5)
+    ax2.set_title("Speed vs. Perplexity Pareto Frontier (Bottom-Left is Best)", fontsize=11.5, fontweight="bold")
+    ax2.set_xlabel("Latency per Article (ms — Left is Faster)", fontsize=10.5)
+    ax2.set_ylabel("WikiText-2 Unseen Perplexity (Lower is Better)", fontsize=10.5)
     ax2.grid(True, linestyle=":", alpha=0.6)
     ax2.legend(fontsize=8.3, loc="upper right")
 
     fig.suptitle(
-        "Native Rust (PyO3 O(1) Ters İndeks) + Alt-Uzay Cebiri Hızlandırması: Qwen3-4B'den Hem Daha Küçük Hem Daha Hızlı!",
+        "Native Rust (PyO3 O(1) Inverted Index) + Subspace Algebra: Smaller & Faster than Qwen3-4B",
         fontsize=12.6,
         fontweight="bold",
         y=0.99,

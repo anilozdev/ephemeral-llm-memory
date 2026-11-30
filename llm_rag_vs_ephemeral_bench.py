@@ -1538,7 +1538,7 @@ def evaluate_isolated_qa_arm(
 
 
 # ---------------------------------------------------------------------------
-# 5. Grafik Üretimi (`results/llm_rag_vs_ephemeral_v31.png`)
+# 5. Plot Generation (`results/llm_rag_vs_ephemeral_v31.png`)
 # ---------------------------------------------------------------------------
 
 def save_rag_vs_ephemeral_plot(
@@ -1549,24 +1549,24 @@ def save_rag_vs_ephemeral_plot(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(17.2, 6.6), dpi=180)
 
-    # Sol Grafik: WikiText-2 PPL & Hız (Standart BM25 RAG vs Ephemeral v3.1 vs Qwen3-4B)
+    # Left Panel: WikiText-2 PPL (Standard Okapi BM25 RAG vs. Ephemeral v3.1 vs. Qwen3-4B)
     p_keys = ["1.7B_Static", "1.7B_BM25_RAG", "1.7B_Ephem_v31", "4B_Static"]
     p_lbls = [
-        f"1.7B Statik\n({ppl_res['1.7B_Static']['ms_per_art']:.0f} ms)",
-        f"1.7B + BM25 RAG\n({ppl_res['1.7B_BM25_RAG']['ms_per_art']:.0f} ms)",
-        f"1.7B + Ephem v3.1\n({ppl_res['1.7B_Ephem_v31']['ms_per_art']:.0f} ms)",
-        f"4B Statik\n({ppl_res['4B_Static']['ms_per_art']:.0f} ms)",
+        "Qwen3-1.7B\nStatic\n(256 KV tok)",
+        "1.7B + Okapi\nBM25 RAG\n(384 KV tok)",
+        "1.7B + Ephemeral\nv3.1 (0-BP)\n(256 KV tok)",
+        "Qwen3-4B\nStatic Ref.\n(256 KV tok)",
     ]
     gen_p = [float(ppl_res[k]["ppl"]) for k in p_keys]
     oov_p = [float(ppl_res[k]["oov_ppl"]) for k in p_keys]
 
     xp = np.arange(len(p_keys))
     w = 0.35
-    b1 = ax1.bar(xp - w / 2, gen_p, w, label="Genel Token PPL (Düşük Daha İyi)", color="#1e293b", alpha=0.92)
-    b2 = ax1.bar(xp + w / 2, oov_p, w, label="Yeni/Nadir Varlık (OOV) PPL (Düşük Daha İyi)", color="#dc2626", alpha=0.90)
+    b1 = ax1.bar(xp - w / 2, gen_p, w, label="Overall Token PPL (Lower is Better)", color="#1e293b", alpha=0.92)
+    b2 = ax1.bar(xp + w / 2, oov_p, w, label="Rare / OOV Entity PPL (Lower is Better)", color="#dc2626", alpha=0.90)
 
-    ax1.set_title("WikiText-2 PPL & Hız: Standart BM25 RAG vs Ephemeral v3.1 (0-BP)", fontsize=11.5, fontweight="bold")
-    ax1.set_ylabel("Token Perplexity (PPL - Düşük Daha İyi)", fontsize=10.5)
+    ax1.set_title("WikiText-2 Streaming PPL: Okapi BM25 RAG vs. Ephemeral v3.1 (0-BP)", fontsize=11.5, fontweight="bold")
+    ax1.set_ylabel("Token Perplexity (Lower is Better)", fontsize=10.5)
     ax1.set_xticks(xp)
     ax1.set_xticklabels(p_lbls, fontsize=9.2)
     ax1.set_ylim(0, max(oov_p) * 1.18)
@@ -1587,7 +1587,7 @@ def save_rag_vs_ephemeral_plot(
                 fontweight="bold",
             )
 
-    # Sağ Grafik: 36-Soruluk İzole QA (Sınırlı-KV RAG vs Ephemeral & Tam-KV Entropi Kapısı)
+    # Right Panel: 36-Question Multi-Hop QA Isolation (Bounded-KV RAG vs. Ephemeral & Full-KV Gate)
     q_keys = [
         "1.7B_BM25_RAG",
         "4B_BM25_RAG",
@@ -1600,11 +1600,11 @@ def save_rag_vs_ephemeral_plot(
     q_lbls = [
         "1.7B +\nBM25 RAG",
         "4B +\nBM25 RAG",
-        "1.7B+Ephem\n(Sadece Geri-Çağ.)",
-        "1.7B+Ephem\n(Tam v3.1 0-BP)",
-        "1.7B Statik\n(Tam-KV)",
-        "1.7B+Ephem\n(Tam-KV v3.1)",
-        "4B Statik\n(Tam-KV)",
+        "1.7B+Ephem\n(Retrieval Only)",
+        "1.7B+Ephem\n(Full v3.1 0-BP)",
+        "1.7B Static\n(Full-KV)",
+        "1.7B+Ephem\n(Full-KV Gated)",
+        "4B Static\n(Full-KV)",
     ]
     em_v = [float(qa_res[k]["em"]) for k in q_keys]
     bridge_v = [float(qa_res[k]["bridge_em"]) for k in q_keys]
@@ -1612,12 +1612,12 @@ def save_rag_vs_ephemeral_plot(
 
     xq = np.arange(len(q_keys))
     wq = 0.26
-    r1 = ax2.bar(xq - wq, em_v, wq, label="Genel Kesin EM (%)", color="#2563eb", alpha=0.92)
-    r2 = ax2.bar(xq, bridge_v, wq, label="Anlamsal Köprü (2-Hop) EM (%)", color="#f59e0b", alpha=0.90)
-    r3 = ax2.bar(xq + wq, logic_v, wq, label="Koşullu Mantık EM (%)", color="#10b981", alpha=0.90)
+    r1 = ax2.bar(xq - wq, em_v, wq, label="Overall Exact Match (%)", color="#2563eb", alpha=0.92)
+    r2 = ax2.bar(xq, bridge_v, wq, label="2-Hop Semantic Bridge EM (%)", color="#f59e0b", alpha=0.90)
+    r3 = ax2.bar(xq + wq, logic_v, wq, label="Conditional Logic EM (%)", color="#10b981", alpha=0.90)
 
-    ax2.set_title("36-Soruluk İzole QA: Standart RAG vs Ephemeral v3.1 & Tam-KV Mantık Düzeltmesi", fontsize=11.2, fontweight="bold")
-    ax2.set_ylabel("Doğruluk Skoru (%)", fontsize=10.5)
+    ax2.set_title("36-Question QA Isolation: BM25 RAG vs. Ephemeral & Full-KV Entropy Gate", fontsize=11.2, fontweight="bold")
+    ax2.set_ylabel("Exact Match Accuracy (%)", fontsize=10.5)
     ax2.set_xticks(xq)
     ax2.set_xticklabels(q_lbls, fontsize=8.3)
     ax2.set_ylim(0, 115)
@@ -1639,7 +1639,7 @@ def save_rag_vs_ephemeral_plot(
             )
 
     fig.suptitle(
-        "Standart BM25 RAG vs 0-Backprop Ephemeral v3.1 İzolasyonu (Qwen3-1.7B vs Qwen3-4B)",
+        "Standard Okapi BM25 RAG vs. 0-Backprop Ephemeral v3.1 Isolation (Qwen3-1.7B vs. Qwen3-4B)",
         fontsize=13,
         fontweight="bold",
         y=0.99,
