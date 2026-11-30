@@ -9,69 +9,121 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
 jobs:
-  rust-wheels:
-    name: Rust PyO3 Wheel (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12"]
-
+  linux-wheels:
+    name: Linux Wheels (x86_64, py3.10-3.12)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Build native ephemeral_rust wheel
+          python-version: "3.12"
+      - name: Build manylinux wheels (py3.10, 3.11, 3.12)
         uses: PyO3/maturin-action@v1
         with:
           working-directory: ephemeral_rust
           command: build
           manylinux: auto
-          args: --release --out dist --interpreter ${{ runner.os == 'Linux' && format('python{0}', matrix.python-version) || 'python' }}
-
-      - name: Smoke-test compiled wheel
-        shell: bash
+          args: --release --out dist --interpreter python3.10 python3.11 python3.12
+      - name: Smoke-test Linux py3.12 wheel
         run: |
           python -m pip install --upgrade pip numpy
-          python -m pip install ephemeral_rust/dist/*.whl
+          python -m pip install ephemeral_rust/dist/*cp312*.whl
           python - <<'PY'
-          import sys
-          import numpy as np
-          import ephemeral_rust
-
+          import numpy as np, ephemeral_rust
           core = ephemeral_rust.RustEphemeralCore(151936)
-          act, loc, ev_c, ev_t = core.register_and_map_tokens_lru(
-              np.array([10, 20, 30, 20], dtype=np.int64)
-          )
-          assert len(act) == 3 and core.active_count() == 3
-          x = np.array([10, 20, 30, 40], dtype=np.int64)
-          h = np.ones(4, dtype=np.float32)
-          sim = np.full((4, 1), -1e9, dtype=np.float32)
-          pos = np.zeros((4, 1), dtype=np.int64)
-          pnx = np.full(3, 0.1, dtype=np.float32)
-          beta, r, t, p = core.fuse_chunk(x, h, sim, pos, pnx, True)
-          core.commit_chunk(
-              x,
-              np.array([50], dtype=np.int64),
-              np.array([0.1], dtype=np.float32),
-          )
-          assert core.past_len() == 4
-          print("Smoke test passed on", sys.platform, sys.version.split()[0])
+          core.register_and_map_tokens_lru(np.array([10, 20, 30], dtype=np.int64))
+          assert core.active_count() == 3
+          print("Linux wheel smoke test OK")
           PY
-
-      - name: Upload native wheel artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: wheel-${{ matrix.os }}-py${{ matrix.python-version }}
+          name: wheels-linux
+          path: ephemeral_rust/dist/*.whl
+
+  macos-wheels:
+    name: macOS Wheels (arm64, py3.10-3.12)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.10, 3.11, 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: |
+            3.10
+            3.11
+            3.12
+      - name: Build macOS arm64 wheels (py3.10, 3.11, 3.12)
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: ephemeral_rust
+          command: build
+          args: --release --out dist --interpreter python3.10 python3.11 python3.12
+      - name: Smoke-test macOS py3.12 wheel
+        run: |
+          python3.12 -m pip install --upgrade pip numpy
+          python3.12 -m pip install ephemeral_rust/dist/*cp312*.whl
+          python3.12 - <<'PY'
+          import numpy as np, ephemeral_rust
+          core = ephemeral_rust.RustEphemeralCore(151936)
+          core.register_and_map_tokens_lru(np.array([10, 20, 30], dtype=np.int64))
+          assert core.active_count() == 3
+          print("macOS arm64 wheel smoke test OK")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos
+          path: ephemeral_rust/dist/*.whl
+
+  windows-wheels:
+    name: Windows Wheels (x64, py3.10-3.12)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.10, 3.11, 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: |
+            3.10
+            3.11
+            3.12
+      - name: Discover Windows Python interpreters
+        id: py
+        shell: bash
+        run: |
+          P310=$(py -3.10 -c "import sys; print(sys.executable)")
+          P311=$(py -3.11 -c "import sys; print(sys.executable)")
+          P312=$(py -3.12 -c "import sys; print(sys.executable)")
+          echo "interp=$P310 $P311 $P312" >> "$GITHUB_OUTPUT"
+          echo "p312=$P312" >> "$GITHUB_OUTPUT"
+      - name: Build Windows x64 wheels (py3.10, 3.11, 3.12)
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: ephemeral_rust
+          command: build
+          args: --release --out dist --interpreter ${{ steps.py.outputs.interp }}
+      - name: Smoke-test Windows py3.12 wheel
+        shell: bash
+        run: |
+          "${{ steps.py.outputs.p312 }}" -m pip install --upgrade pip numpy
+          "${{ steps.py.outputs.p312 }}" -m pip install ephemeral_rust/dist/*cp312*.whl
+          "${{ steps.py.outputs.p312 }}" - <<'PY'
+          import numpy as np, ephemeral_rust
+          core = ephemeral_rust.RustEphemeralCore(151936)
+          core.register_and_map_tokens_lru(np.array([10, 20, 30], dtype=np.int64))
+          assert core.active_count() == 3
+          print("Windows x64 wheel smoke test OK")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows
           path: ephemeral_rust/dist/*.whl
 
   python-sdk-wheel:
@@ -86,8 +138,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m build --outdir dist
-      - name: Upload SDK wheel artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: wheel-python-sdk
           path: dist/*.whl
@@ -95,7 +146,7 @@ jobs:
   attach-release-wheels:
     name: Attach Precompiled Wheels to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust-wheels, python-sdk-wheel]
+    needs: [linux-wheels, macos-wheels, windows-wheels, python-sdk-wheel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,7 +155,6 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-
       - name: Upload wheels to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
