@@ -2,11 +2,11 @@
 
 **Zero-backprop test-time ephemeral memory engine in Rust (`PyO3`) + PyTorch for frozen LLMs — streams `100K+` tokens in constant `3.46 GiB` VRAM and closes 83.0% of the `Qwen3-1.7B → Qwen3-4B` perplexity gap faster than `4B`.**
 
-[![Build Wheels](https://github.com/hocestnonsatis/ephemeral-llm-memory/actions/workflows/wheels.yml/badge.svg)](https://github.com/hocestnonsatis/ephemeral-llm-memory/actions/workflows/wheels.yml)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/hocestnonsatis/ephemeral-llm-memory/blob/main/notebooks/quickstart_colab.ipynb)
+[![Build Wheels](https://github.com/anilozdev/ephemeral-llm-memory/actions/workflows/wheels.yml/badge.svg)](https://github.com/anilozdev/ephemeral-llm-memory/actions/workflows/wheels.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/anilozdev/ephemeral-llm-memory/blob/main/notebooks/quickstart_colab.ipynb)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-DEA584?logo=rust&logoColor=black)](ephemeral_rust/src/lib.rs)
 [![PyO3](https://img.shields.io/badge/PyO3-0.24-3776AB?logo=python&logoColor=white)](ephemeral_rust/Cargo.toml)
-[![Release](https://img.shields.io/badge/Release-v0.3.0-2563EB.svg)](https://github.com/hocestnonsatis/ephemeral-llm-memory/releases/tag/v0.3.0)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-2563EB.svg)](https://github.com/anilozdev/ephemeral-llm-memory/releases/tag/v0.3.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
 
 ![v0.3 102,400-Token Constant-VRAM & 2-Hop Needle Benchmark](results/v03_100k_constant_vram.png)
@@ -46,7 +46,7 @@ flowchart LR
 
 ```bash
 pip install torch transformers numpy
-pip install --find-links https://github.com/hocestnonsatis/ephemeral-llm-memory/releases/expanded_assets/v0.3.0 ephemeral-rust ephemeral-memory
+pip install --find-links https://github.com/anilozdev/ephemeral-llm-memory/releases/expanded_assets/v0.3.0 ephemeral-rust ephemeral-memory
 ```
 
 ### Python SDK (`EphemeralSession`) & Live CLI (`ephemeral-chat`)

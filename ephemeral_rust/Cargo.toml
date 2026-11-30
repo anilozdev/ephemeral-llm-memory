@@ -2,6 +2,9 @@
 name = "ephemeral_rust"
 version = "0.3.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/anilozdev/ephemeral-llm-memory"
+description = "Zero-Backprop O(1) Token-LCS Pitman-Yor, 3-Gram Long-Range Index & Sequential BMA Native Rust Engine"
 
 [lib]
 name = "ephemeral_rust"

@@ -36,6 +36,11 @@ bench = [
     "scipy>=1.11.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/anilozdev/ephemeral-llm-memory"
+Repository = "https://github.com/anilozdev/ephemeral-llm-memory"
+Releases = "https://github.com/anilozdev/ephemeral-llm-memory/releases"
+
 [project.scripts]
 ephemeral-chat = "ephemeral_memory.cli:main"
 
