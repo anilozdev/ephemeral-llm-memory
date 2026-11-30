@@ -2,6 +2,7 @@
 
 **Zero-backprop test-time ephemeral memory engine in Rust (`PyO3`) + PyTorch for frozen LLMs — streams `100K+` tokens in constant `3.46 GiB` VRAM and closes 83.0% of the `Qwen3-1.7B → Qwen3-4B` perplexity gap faster than `4B`.**
 
+[![Build Wheels](https://github.com/hocestnonsatis/ephemeral-llm-memory/actions/workflows/wheels.yml/badge.svg)](https://github.com/hocestnonsatis/ephemeral-llm-memory/actions/workflows/wheels.yml)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/hocestnonsatis/ephemeral-llm-memory/blob/main/notebooks/quickstart_colab.ipynb)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-DEA584?logo=rust&logoColor=black)](ephemeral_rust/src/lib.rs)
 [![PyO3](https://img.shields.io/badge/PyO3-0.24-3776AB?logo=python&logoColor=white)](ephemeral_rust/Cargo.toml)
@@ -201,7 +202,7 @@ python llm_rust_fast_bench.py --wiki_articles 20
 ## Repository Structure
 
 ```text
-├── ci/wheels.yml                            # Multi-OS (Linux/Windows/macOS, py3.10-3.12) wheel CI workflow
+├── .github/workflows/wheels.yml             # Multi-OS (Linux/Windows/macOS, py3.10-3.12) wheel CI/CD
 ├── ephemeral_memory/                        # Python SDK & `ephemeral-chat` Constant-VRAM CLI
 │   ├── __init__.py
 │   ├── cli.py

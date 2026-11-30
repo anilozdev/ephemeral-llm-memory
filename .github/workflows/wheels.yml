@@ -35,18 +35,23 @@ jobs:
         with:
           working-directory: ephemeral_rust
           command: build
-          manylinux: ${{ runner.os == 'Linux' && '2_28' || '' }}
-          args: --release --out dist --interpreter python
+          manylinux: auto
+          args: --release --out dist --interpreter ${{ runner.os == 'Linux' && format('python{0}', matrix.python-version) || 'python' }}
 
       - name: Smoke-test compiled wheel
         shell: bash
         run: |
           python -m pip install --upgrade pip numpy
           python -m pip install ephemeral_rust/dist/*.whl
-          python -c "
-          import numpy as np, ephemeral_rust
+          python - <<'PY'
+          import sys
+          import numpy as np
+          import ephemeral_rust
+
           core = ephemeral_rust.RustEphemeralCore(151936)
-          act, loc, ev_c, ev_t = core.register_and_map_tokens_lru(np.array([10, 20, 30, 20], dtype=np.int64))
+          act, loc, ev_c, ev_t = core.register_and_map_tokens_lru(
+              np.array([10, 20, 30, 20], dtype=np.int64)
+          )
           assert len(act) == 3 and core.active_count() == 3
           x = np.array([10, 20, 30, 40], dtype=np.int64)
           h = np.ones(4, dtype=np.float32)
@@ -54,10 +59,14 @@ jobs:
           pos = np.zeros((4, 1), dtype=np.int64)
           pnx = np.full(3, 0.1, dtype=np.float32)
           beta, r, t, p = core.fuse_chunk(x, h, sim, pos, pnx, True)
-          core.commit_chunk(x, np.array([50], dtype=np.int64), np.array([0.1], dtype=np.float32))
+          core.commit_chunk(
+              x,
+              np.array([50], dtype=np.int64),
+              np.array([0.1], dtype=np.float32),
+          )
           assert core.past_len() == 4
-          print('Smoke test passed for ephemeral_rust on', '${{ matrix.os }}', 'py${{ matrix.python-version }}')
-          "
+          print("Smoke test passed on", sys.platform, sys.version.split()[0])
+          PY
 
       - name: Upload native wheel artifact
         uses: actions/upload-artifact@v4
