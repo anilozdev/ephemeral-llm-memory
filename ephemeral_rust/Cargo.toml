@@ -1,0 +1,19 @@
+[package]
+name = "ephemeral_rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ephemeral_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = "0.24"
+rustc-hash = "2.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

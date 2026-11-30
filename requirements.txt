@@ -1,0 +1,6 @@
+torch>=2.2.0
+transformers>=4.51.0
+datasets>=2.19.0
+numpy>=1.26.0
+matplotlib>=3.8.0
+maturin>=1.7.0

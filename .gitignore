@@ -1,0 +1,33 @@
+# Model checkpoints & weights
+checkpoints/
+data_cache/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+
+# Rust / Maturin build artifacts
+*.whl
+ephemeral_rust/target/
+ephemeral_rust/dist/
+
+# Python cache & virtual environments
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
