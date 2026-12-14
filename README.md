@@ -65,6 +65,43 @@ with EphemeralSession(model, tokenizer) as mem:
     reply = mem.chat("Summarize the thermal safety constraints we discussed earlier.", rolling_kv_budget=384)
 ```
 
+### Serve it — OpenAI-compatible API (2 commands, stdlib server)
+
+```bash
+pip install -e .[bench]   # or the prebuilt wheels above; server itself needs no extra deps
+ephemeral-serve --model Qwen/Qwen3-1.7B            # binds http://127.0.0.1:8000/v1
+```
+
+Then any OpenAI client works by changing only `base_url`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+for chunk in client.chat.completions.create(
+    model="Qwen/Qwen3-1.7B",
+    messages=[{"role": "user", "content": "Summarize our earlier discussion."}],
+    stream=True,
+):
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+No `openai` package handy? `python examples/openai_server_example.py [--stream]` (stdlib only).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Liveness + served model id |
+| `GET /v1/models` | List served model(s) |
+| `POST /v1/chat/completions` | Chat completions, `stream: true` = SSE chunks |
+
+Options: `--host`, `--port`, `--api-key` (or `$EPHEMERAL_API_KEY`;
+requires `Authorization: Bearer <key>`), `--model` (or `$EPHEMERAL_MODEL`).
+Honest v1 notes: a single stateful session serves all requests
+(serialized by a generation lock, multi-turn memory carries over),
+decoding is the greedy safety-gated path (`temperature`/`top_p` accepted
+but ignored), and token `usage` is reported as zeros for now. Loading
+the model uses your GPU — don't serve on a device a training job owns.
+
 Or launch the interactive Constant-VRAM terminal assistant over a local repository or log directory:
 ```bash
 ephemeral-chat --model Qwen/Qwen3-1.7B --ingest ./my_project_dir

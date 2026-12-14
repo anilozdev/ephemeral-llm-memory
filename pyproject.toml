@@ -43,6 +43,7 @@ Releases = "https://github.com/anilozdev/ephemeral-llm-memory/releases"
 
 [project.scripts]
 ephemeral-chat = "ephemeral_memory.cli:main"
+ephemeral-serve = "ephemeral_memory.server:serve_main"
 
 [tool.setuptools.packages.find]
 include = ["ephemeral_memory*"]
