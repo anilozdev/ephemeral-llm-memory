@@ -102,6 +102,10 @@ decoding is the greedy safety-gated path (`temperature`/`top_p` accepted
 but ignored), and token `usage` is reported as zeros for now. Loading
 the model uses your GPU — don't serve on a device a training job owns.
 
+Verified end-to-end on 2026-12-14 with `Qwen/Qwen3-1.7B` on AMD ROCm:
+`/health` ok, `/v1/models` lists the served model, and the example
+client returned a correct streamed and non-streamed completion.
+
 Or launch the interactive Constant-VRAM terminal assistant over a local repository or log directory:
 ```bash
 ephemeral-chat --model Qwen/Qwen3-1.7B --ingest ./my_project_dir
